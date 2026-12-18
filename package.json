@@ -1,0 +1,28 @@
+{
+  "name": "magpie-egress-guard",
+  "version": "0.2.0",
+  "description": "magpie gateway middleware + page: refuse Claude / Codex / Gemini requests when the measured egress is not in the allowed regions",
+  "type": "module",
+  "license": "MIT",
+  "files": ["egress-guard.middleware.js", "bin/", "page/", "README.md"],
+  "scripts": {
+    "test": "node --test test/",
+    "probe": "node bin/probe.mjs --once"
+  },
+  "magpie": {
+    "middleware": "./egress-guard.middleware.js",
+    "page": {
+      "title": "Egress guard",
+      "titles": { "zh": "出口拦截", "zh-TW": "出口攔截" },
+      "file": "page/index.html",
+      "icon": "page/icon.svg"
+    },
+    "options": {
+      "enabled": true,
+      "allow": ["DE"],
+      "agents": ["claude", "claude-desktop", "codex"],
+      "maxAgeSec": 180,
+      "verdict": null
+    }
+  }
+}

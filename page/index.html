@@ -1,0 +1,62 @@
+<!doctype html>
+<html lang="zh">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>出口拦截</title>
+<link rel="stylesheet" href="style.css">
+<script src="_magpie/bridge.js"></script>
+<script src="status.js"></script>
+<script src="app.js" defer></script>
+</head>
+<body>
+<main>
+  <section>
+    <h2>出口拦截</h2>
+    <div class="card">
+      <div class="row">
+        <div class="label">
+          <div class="t">拦截不安全出口</div>
+          <div class="d" id="guardDesc">受保护的智能体的出口位于中国大陆、香港、澳门，不在允许地区，或无法确认时，拦截请求。</div>
+        </div>
+        <button type="button" class="switch" id="enabled" role="switch" aria-checked="false" aria-label="拦截不安全出口"><span></span></button>
+      </div>
+      <div class="row">
+        <div class="label">
+          <div class="t">只允许这些地区</div>
+          <div class="d">国家代码，逗号分隔，例如 DE。留空不限（中国大陆、香港、澳门除外）。</div>
+        </div>
+        <input id="allow" type="text" spellcheck="false" autocomplete="off" placeholder="不限">
+      </div>
+      <div class="row">
+        <div class="label">
+          <div class="t">受保护的智能体</div>
+          <div class="d">只拦截这些智能体经过 magpie 的请求，按各自厂商的线路判断。</div>
+        </div>
+      </div>
+      <div class="row agents" id="agents"></div>
+      <div class="row status" id="status">
+        <span class="ic" id="statusIc"></span>
+        <div class="label">
+          <div class="t" id="statusTitle">…</div>
+          <div class="d" id="statusDetail"></div>
+        </div>
+      </div>
+    </div>
+    <p class="note" id="saveNote"></p>
+  </section>
+
+  <section>
+    <div class="head">
+      <h2>线路检测</h2>
+      <div class="tools">
+        <span class="muted" id="checkedAt"></span>
+        <button type="button" id="check"><span class="spin" aria-hidden="true">↻</span> 检测</button>
+      </div>
+    </div>
+    <div id="vendors"></div>
+    <p class="note">后台检测每 <span id="interval">60</span> 秒运行一次（LaunchAgent io.github.magpie-egress-guard）。点「检测」会让它立即再测一次。</p>
+  </section>
+</main>
+</body>
+</html>
