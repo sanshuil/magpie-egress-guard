@@ -1,6 +1,10 @@
 import { test } from "node:test"
 import assert from "node:assert/strict"
-import { measure, connOf, magpieChainsOf, sameChain, merged, parseScutil, VENDORS } from "../bin/probe.mjs"
+import { measure, connOf, magpieChainsOf, sameChain, merged, parseScutil, withRetries, carryForward, VENDORS } from "../bin/probe.mjs"
+import { rulesOf } from "../egress-guard.middleware.js"
+
+const strictAll = rulesOf({ rules: Object.fromEntries(["anthropic", "openai", "google", "xai", "mistral"].map((id) => [id, { enabled: true, regionMode: "allow", regions: ["DE"] }])) })
+const anyRegion = rulesOf({ rules: Object.fromEntries(["anthropic", "openai", "google", "xai", "mistral"].map((id) => [id, { enabled: true, regionMode: "deny", regions: [] }])) })
 
 const trace = (loc, colo, ip) => `fl=1\nip=${ip}\ncolo=${colo}\nloc=${loc}\n`
 const CC = ["corp-proxy", "ai-group"]
@@ -28,31 +32,31 @@ const base = {
 }
 
 test("Cloudflare hosts take their own trace", async () => {
-  const v = await measure({ allow: ["DE"], sock: "x" }, fake(base))
+  const v = await measure({ rules: strictAll, retries: 0, sock: "x" }, fake(base))
   assert.equal(v.vendors.anthropic.confirmed, true)
-  assert.equal(v.vendors.anthropic.ok, true)
+  assert.equal(v.vendors.anthropic.state, "ok")
   assert.equal(v.vendors.anthropic.colo, "FRA")
   assert.equal(v.vendors.anthropic.rule, "DomainSuffix,anthropic.com")
-  assert.equal(v.vendors.xai.ok, false)
+  assert.equal(v.vendors.xai.state === "ok", false)
   assert.equal(v.vendors.xai.confirmed, true)
 })
 
 test("google takes the trace of a host on the identical chain", async () => {
-  const v = await measure({ allow: ["DE"], sock: "x" }, fake(base))
+  const v = await measure({ rules: strictAll, retries: 0, sock: "x" }, fake(base))
   const g = v.vendors.google
   assert.equal(g.confirmed, true)
   assert.equal(g.loc, "US")
   assert.equal(g.via, "api.x.ai")
   assert.deepEqual(g.chains, AI)
-  assert.equal(g.ok, false)
+  assert.equal(g.state === "ok", false)
 })
 
 test("google is not confirmed when no host shares its chain", async () => {
   const t = { ...base, "generativelanguage.googleapis.com": { status: 404, chains: ["DIRECT"] } }
   const f = fake(t)
-  const v = await measure({ allow: [], sock: "x" }, f)
+  const v = await measure({ rules: anyRegion, retries: 0, sock: "x" }, f)
   assert.equal(v.vendors.google.confirmed, false)
-  assert.equal(v.vendors.google.ok, false)
+  assert.equal(v.vendors.google.state === "ok", false)
   assert.match(v.vendors.google.error, /no Cloudflare host found on the same line \(DIRECT\)/)
   // it tried the extra Cloudflare hosts before giving up
   assert.ok(f.asked.includes("www.cloudflare.com/cdn-cgi/trace"))
@@ -60,7 +64,7 @@ test("google is not confirmed when no host shares its chain", async () => {
 
 test("google is not confirmed without a controller", async () => {
   const t = { ...base, "generativelanguage.googleapis.com": { status: 404, chains: null } }
-  const v = await measure({ allow: [], sock: "" }, fake(t))
+  const v = await measure({ rules: anyRegion, retries: 0, sock: "" }, fake(t))
   assert.equal(v.vendors.google.confirmed, false)
   assert.match(v.vendors.google.error, /no mihomo controller/)
 })
@@ -72,24 +76,24 @@ test("google uses an extra host when no vendor shares its chain", async () => {
     "grok.com": { body: trace("US", "SJC", "1.1.1.1"), chains: AI },
     "x.ai": { body: trace("JP", "NRT", "3.3.3.3"), chains: ["JP-01", "g"] },
   }
-  const v = await measure({ allow: [], sock: "x" }, fake(t))
+  const v = await measure({ rules: anyRegion, retries: 0, sock: "x" }, fake(t))
   assert.equal(v.vendors.google.via, "x.ai")
   assert.equal(v.vendors.google.loc, "JP")
-  assert.equal(v.vendors.google.ok, true)
+  assert.equal(v.vendors.google.state, "ok")
 })
 
 test("an unreachable vendor fails, and is not ok", async () => {
   const t = { ...base }
   delete t["api.anthropic.com"]
-  const v = await measure({ allow: ["DE"], sock: "x" }, fake(t))
+  const v = await measure({ rules: strictAll, retries: 0, sock: "x" }, fake(t))
   assert.equal(v.vendors.anthropic.reachable, false)
-  assert.equal(v.vendors.anthropic.ok, false)
+  assert.equal(v.vendors.anthropic.state === "ok", false)
   assert.equal(v.vendors.anthropic.error, "ENOTFOUND")
 })
 
 test("a trace without loc is not confirmed", async () => {
   const t = { ...base, "api.openai.com": { status: 403, body: "denied", chains: CC } }
-  const v = await measure({ allow: ["DE"], sock: "x" }, fake(t))
+  const v = await measure({ rules: strictAll, retries: 0, sock: "x" }, fake(t))
   assert.equal(v.vendors.openai.confirmed, false)
   assert.match(v.vendors.openai.error, /no loc \(HTTP 403\)/)
 })
@@ -125,16 +129,51 @@ test("sameChain", () => {
   assert.equal(sameChain(null, CC), false)
 })
 
-test("merged keeps the page's settings and seeds missing ones", () => {
+test("merged keeps the page's rules and turns the old setting into rules", () => {
   const verdict = { checkedAt: 1 }
-  const m = merged({ enabled: false, allow: [], agents: ["gemini"], checkRequestedAt: 5 }, { allow: ["DE"], interval: 60 }, verdict)
-  assert.deepEqual(m, { enabled: false, allow: [], agents: ["gemini"], checkRequestedAt: 5, maxAgeSec: 180, probe: { interval: 60 }, verdict })
-  const s = merged({ verdict: { allow: ["NL"] } }, {}, verdict)
-  assert.deepEqual([s.enabled, s.allow, s.agents], [true, ["NL"], ["claude", "claude-desktop", "codex"]])
+  const m = merged({ enabled: false, allow: ["NL"], agents: ["gemini"], checkRequestedAt: 5 }, { interval: 60 }, verdict)
+  assert.equal(m.enabled, false)
+  assert.equal(m.checkRequestedAt, 5)
+  assert.equal(m.allow, undefined)
+  assert.equal(m.agents, undefined)
+  assert.equal(m.rules.google.enabled, true)
+  assert.equal(m.rules.anthropic.enabled, false)
+  assert.deepEqual([m.rules.google.regionMode, m.rules.google.regions], ["allow", ["NL"]])
+  assert.equal(m.probe.interval, 60)
+  assert.equal(m.verdict, verdict)
+  const kept = merged({ rules: { anthropic: { enabled: true, nodes: ["corp-proxy"] } }, probe: { timeoutSec: 30, retries: 1, interval: 120 } }, { interval: 60, timeout: 8000 }, verdict)
+  assert.deepEqual(kept.rules.anthropic.nodes, ["corp-proxy"])
+  assert.deepEqual(kept.probe, { interval: 120, timeoutSec: 30, retries: 1 })
+})
+
+test("withRetries tries again after a failure and counts the tries", async () => {
+  let n = 0
+  const flaky = async (host) => (++n < 3 ? { host, error: "ECONNRESET" } : { host, error: "", body: "ok" })
+  const r = await withRetries(flaky, 2, 0)("h", "/", {})
+  assert.equal(r.error, "")
+  assert.equal(r.tries, 3)
+  n = 0
+  const r2 = await withRetries(flaky, 1, 0)("h", "/", {})
+  assert.equal(r2.error, "ECONNRESET")
+  assert.equal(r2.tries, 2)
 })
 
 test("parseScutil reads the system HTTPS proxy", () => {
   const out = "<dictionary> {\n  HTTPEnable : 1\n  HTTPPort : 7890\n  HTTPProxy : 127.0.0.1\n  HTTPSEnable : 1\n  HTTPSPort : 7890\n  HTTPSProxy : 127.0.0.1\n}"
   assert.equal(parseScutil(out), "127.0.0.1:7890")
   assert.equal(parseScutil("<dictionary> {\n  HTTPSEnable : 0\n}"), "")
+})
+
+test("carryForward keeps the last confirmed line through a blip, not a wrong one", () => {
+  const now = 1_800_000_000_000
+  const good = { reachable: true, confirmed: true, loc: "DE", chains: CC, checkedAt: now - 60_000 }
+  const prev = { checkedAt: now - 60_000, vendors: { anthropic: good, openai: good } }
+  const cur = { checkedAt: now, vendors: { anthropic: { reachable: false, error: "ECONNRESET", tries: 3 }, openai: { reachable: true, confirmed: true, loc: "US", chains: AI, checkedAt: now } } }
+  const v = carryForward(prev, cur, 180)
+  assert.equal(v.vendors.anthropic.carried, true)
+  assert.equal(v.vendors.anthropic.loc, "DE")
+  assert.equal(v.vendors.anthropic.lastError, "ECONNRESET")
+  assert.equal(v.vendors.openai.loc, "US") // reached and wrong: not covered up
+  const old = carryForward({ ...prev, vendors: { anthropic: { ...good, checkedAt: now - 600_000 } } }, { checkedAt: now, vendors: { anthropic: { reachable: false } } }, 180)
+  assert.equal(old.vendors.anthropic.carried, undefined)
 })

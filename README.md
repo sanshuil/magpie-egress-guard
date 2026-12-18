@@ -1,139 +1,96 @@
 # magpie-egress-guard
 
-magpie 插件：Claude Code / Codex / Gemini 等智能体经过 magpie 网关的请求，只有在对应厂商线路的出口位于允许地区（默认 `DE`）时才放行，否则直接 403 拒绝。带一个 magpie 页面（侧栏「插件」组里的「出口拦截」），用来改设置、看线路、手动检测。
+[magpie](https://github.com/yetone/magpie) 插件：给每个 AI 配一条出口规则（地区、节点、出口 IP、机房），线路不符合就拒绝该 AI 的请求，并在 magpie 窗口里提供「出口拦截」页面做线路检测。
 
-## 组成
+**English:** A magpie plugin that checks the network line each AI vendor's traffic leaves on (country, proxy node, egress IP, Cloudflare colo) and rejects that vendor's agent requests with a 403 when the line doesn't match the vendor's rule. Includes an in-app page for rules and line checks. A background probe (macOS LaunchAgent) does the measuring. Fail-closed by default.
+
+仅支持 macOS（后台检测依赖 LaunchAgent；其他系统可前台运行 probe）。
+
+## 工作方式
 
 | 部分 | 作用 |
 |---|---|
-| `egress-guard.middleware.js`（出口拦截） | 网关中间件，跑在 magpie 内置的 JS 引擎（moejs）里。`onRequest` 读 `ctx.options`，按 `ctx.agent` 找到厂商线路，不符合就 `ctx.reject(403, 原因)` |
-| `bin/probe.mjs`（线路检测） | LaunchAgent 每 60 秒运行一次，测各厂商的出口，用 `magpie plugin options` 写进插件配置的 `verdict` |
-| `page/`（页面） | magpie 窗口里的插件页面：出口拦截开关、允许地区、受保护的智能体、状态行；线路检测卡片和「检测」按钮 |
+| `bin/probe.mjs` 后台检测 | 每隔一段时间请求各厂商 API 域名的 `/cdn-cgi/trace`，得到出口 IP、国家、Cloudflare 机房；如有 mihomo（Clash Verge 等）控制器，再查这条连接实际走的代理链。结果写进插件 options |
+| `egress-guard.middleware.js` 网关中间件 | 在 magpie 网关里，对每个请求按发起它的 agent 找到厂商，用该厂商的规则判断最新检测结果，不符合就 `403` |
+| `page/` 出口拦截页面 | 在 magpie 侧边栏「插件」里。编辑规则、超时，查看每条线路，点「检测」立即重测 |
 
-为什么这样拆：中间件没有 fetch，也不能读文件；插件页面运行在沙箱 iframe 里（`connect-src 'none'`），也不能联网。页面只能通过 magpie 的 bridge 读写本插件的 options（`magpie.options.get/set`）。所以测线路只能放在 magpie 之外的进程里做，三者都通过插件 options 交换数据。
+页面在 magpie 的沙箱里运行，不能联网，所以「检测」按钮由后台检测进程执行。
 
-magpie 也支持页面带一个本地服务（`magpie.page.service`，由 Bun 插件宿主运行），但本插件没有用。原因：
-- 一旦 package.json 有 `main`，插件就不再是 "in-magpie-only"。之后每次写 options（probe 每 60 秒写一次）都会重启 Bun 宿主，所有插件跟着重启。
-- 宿主是按需启动、可能被回收的，不适合做 fail-closed 所依赖的周期检测。
-- 宿主进程带 `HTTPS_PROXY`，进程名也不是 magpie，测到的线路不一定和网关一致。
+## 规则
 
-LaunchAgent 常驻、和插件宿主无关，作为周期检测更可靠。
+每个 AI 一条规则，在页面上编辑：
 
-## 页面
-
-位置：magpie 窗口侧栏 → 「插件」组 → **出口拦截**（盾牌图标）。
-
-- **出口拦截**
-  - 「拦截不安全出口」开关，写 `options.enabled`。
-  - 「只允许这些地区」：两位国家代码，逗号分隔，写 `options.allow`。留空表示除 CN/HK/MO 外都行。
-  - 「受保护的智能体」：勾选框，写 `options.agents`。
-  - 状态行：放行 / 拦截 + 原因，和中间件的判定一致。
-- **线路检测**：上次检测时间 + 「检测」按钮。每个厂商一张卡片，显示路径：本机 → 本地代理（地址 · mihomo 代理链）→ 出口 IP + 国家 · 机房 → 目标主机 + 耗时，右上角是 连通 / 拦截 / 失败 标签，底部是原因和命中的 mihomo 规则。
-
-「检测」按钮的原理：页面把 `options.checkRequestedAt` 写成当前时间。常驻的 probe 每秒看一次 `~/.config/magpie/plugins.json` 的修改时间（只看 mtime，内容仍通过 `magpie plugin options` 读），发现新请求就立即检测一次，写回的 verdict 带 `requestedAt`，页面等到它后刷新。probe 没在跑时，45 秒后页面会提示。
-
-## 各厂商出口怎么测
-
-| 厂商 | 主机 | 方法 |
-|---|---|---|
-| Anthropic | api.anthropic.com | 该主机自己的 `/cdn-cgi/trace`（Cloudflare），得到 ip / loc / colo |
-| OpenAI | api.openai.com | 同上 |
-| xAI Grok | api.x.ai | 同上 |
-| Mistral | api.mistral.ai | 同上 |
-| Google Gemini | generativelanguage.googleapis.com | 不在 Cloudflare 后面，没有 trace。先连这个主机，在连接还开着时按本地端口到 mihomo 控制器的 `/connections` 里查这条连接实际走的代理链（如 `fallback ← us-node-1`）；再找一个代理链完全相同的 Cloudflare 主机（先看上面几家，再试 grok.com、x.ai、chat.mistral.ai、www.cloudflare.com、one.one.one.one），用它的 trace 作为出口 |
-
-每条连接都在 mihomo 里查代理链和命中规则，显示在卡片上。
-
-probe 和 magpie 一样走系统 HTTPS 代理（默认读 `scutil --proxy`，即 127.0.0.1:7890）。`--proxy none` 改为直连，由 TUN 接管。如果 mihomo 里能看到 magpie 进程自己到同一主机的连接，并且它的代理链和 probe 测的不同，该厂商记为「出口无法确认」。
-
-**出口无法确认 = 拦截。** 以下情况都算：
-- Google：没有 mihomo 控制器，或找不到同一代理链的 Cloudflare 主机；
-- trace 没有 loc；
-- magpie 自己走的代理链和测到的不一样。
-
-主机连不上的标为「失败」，同样拦截。
-
-## 智能体与厂商
-
-`ctx.agent` 用 magpie 自己的 agent id（见 magpie 源码 `internal/agent`）：
-
-| ctx.agent | 厂商线路 |
+| 设置 | 说明 |
 |---|---|
-| `claude`、`claude-desktop`、`claude-science` | anthropic |
-| `codex` | openai |
-| `gemini`（Gemini CLI）、`agy`（Antigravity CLI）、`antigravity`（Antigravity App） | google |
-| `grok`（Grok Build CLI）、`grok-app` | xai |
-| `vibe`（Mistral Vibe） | mistral |
+| 开关 | 开启后才拦截这家 AI 的 agent |
+| 地区 | 「只允许」或「禁止」一组国家代码；留空不限 |
+| 节点 | 线路须经过的代理名（mihomo 代理链里任意一个），可用 `*` 通配；需要 mihomo 控制器 |
+| 出口 IP | IP 或 CIDR，IPv4/IPv6 都行 |
+| 机房 | Cloudflare 机房代码，如 `FRA` |
+| 无法确认时 | 「拦截」或「放行」 |
 
-不在表里的 agent 按 `ctx.protocol` 推断（`anthropic` → anthropic，`responses`/`chat` → openai，`gemini` → google）。只有勾选了的 agent 受保护，默认 `claude`、`claude-desktop`、`codex`。注意：中间件按 agent 判断厂商，不按实际上游。比如 Gemini CLI 被 magpie 路由到别的厂商时，仍按 google 线路判断。
+设了的条件全部满足才放行；任一条件不符合直接拦截（即使「无法确认时」选了放行）。
 
-## 判定（fail closed）
+默认值：
 
-对受保护的 agent，以下任一情况都会 403：
-- 没有检测结果；
-- 结果超过 `maxAgeSec`（默认 180 秒）；
-- 该厂商没测；
-- 连不上；
-- 出口无法确认；
-- 国家不在 `allow` 里。
+| AI | 默认 |
+|---|---|
+| Anthropic（Claude Code、Claude Desktop）、OpenAI（Codex） | 开启；只允许 `DE`；无法确认时拦截 |
+| Google Gemini、xAI Grok、Mistral | 关闭；禁止 `CN,HK,MO`；无法确认时拦截 |
 
-`enabled: false` 时全部放行。地区由中间件根据 `verdict` 里的 `loc` 和当前的 `allow` 判断，所以在页面改了地区，下一个请求就按新地区判断，不用等重新检测。
+### 慢不等于错
 
-## options
+- 检测超时默认 15 秒，失败重试 2 次（间隔 3 秒），都可在页面调整。
+- 某次检测连不上时，沿用上一次测到的线路，直到超过有效期；有效期 = 2 × 检测间隔 + 超时 × (重试 + 1) + 30 秒（至少 180 秒）。
+- 测到了但线路不对（节点、IP、地区不符），立即拦截，不沿用。
 
-```json
-{
-  "enabled": true,
-  "allow": ["DE"],
-  "agents": ["claude", "claude-desktop", "codex"],
-  "maxAgeSec": 180,
-  "checkRequestedAt": 0,
-  "probe": { "interval": 60 },
-  "verdict": { "checkedAt": 0, "proxy": "127.0.0.1:7890", "vendors": { "anthropic": { "reachable": true, "confirmed": true, "loc": "DE", "colo": "FRA", "ip": "…", "chains": ["corp-proxy", "ai-group"], "rule": "DomainSuffix,anthropic.com", "ms": 700 } } }
-}
-```
+### 怎么测 Gemini
 
-probe 写入前会重新读一遍 options，只替换 `verdict` 和 `probe`，页面改的设置保留。
+Google 的 API 不在 Cloudflare 后面，没有 trace。probe 先连 `generativelanguage.googleapis.com`，在 mihomo 里查这条连接的代理链，再找一个代理链完全相同的 Cloudflare 域名，用它的 trace 作为出口。没有 mihomo 控制器或找不到同链路的域名时为「无法确认」。
 
 ## 安装
 
 ```sh
-cd ~/project/github/magpie-egress-guard
-npm test                                   # 单测
-node bin/probe.mjs --once --dry            # 先看一次检测结果，不写配置
+git clone https://github.com/sanshuil/magpie-egress-guard.git
+cd magpie-egress-guard
+npm test
 
-magpie plugin add ~/project/github/magpie-egress-guard
-node bin/probe.mjs --once                  # 写入第一份检测结果
-
-# 常驻检测（每 60 秒，并响应页面的「检测」）
-sed "s#__REPO__#$PWD#" launchd/io.github.magpie-egress-guard.plist > ~/Library/LaunchAgents/io.github.magpie-egress-guard.plist
-launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/io.github.magpie-egress-guard.plist
+magpie plugin add "$PWD"            # 或 magpie plugin add github:sanshuil/magpie-egress-guard
+node bin/probe.mjs --once --dry     # 看一次检测结果，不写配置
+node bin/install-agent.mjs          # 安装后台检测（LaunchAgent），立即开始
 ```
 
-更新代码后重启 probe：`launchctl kickstart -k gui/$(id -u)/io.github.magpie-egress-guard`。
+然后在 magpie 侧边栏「插件 › 出口拦截」里检查结果、调整规则。
 
-查看状态：`magpie plugin list`（应显示 `gateway middleware onRequest` 和 `page Egress guard`）、`magpie plugin options magpie-egress-guard`、`tail -f /tmp/magpie-egress-guard.log`。
+`install-agent.mjs` 参数：`--label`（默认 `io.github.magpie-egress-guard`）、`--log`（默认系统临时目录下 `magpie-egress-guard.log`）、`--node`（默认 PATH 里的 node）、`--` 之后的参数原样传给 probe。
 
-## probe 参数
+### probe 参数
 
-- `--interval 60`、`--once`、`--dry`
-- `--allow DE,NL` 和 `--agents claude,codex`：只在 options 里还没有时作为初始值，之后以页面设置为准
-- `--max-age 180`、`--timeout 8000`
-- `--proxy 127.0.0.1:7890 | none`（默认读系统代理）
-- `--mihomo <unix socket>`（默认 `/var/run/clash-verge-service/users/<uid>/verge-mihomo.sock`）
+- `--proxy host:port | none`：默认读 macOS 系统 HTTPS 代理；`none` 直连（由 TUN 接管）
+- `--mihomo <unix socket>`：默认自动查找 Clash Verge 的 socket，也可用 `MIHOMO_SOCKET` 环境变量
+- `--magpie <path>`：magpie 可执行文件，默认 `/Applications/magpie.app/...`，也可用 `MAGPIE_BIN`
+- `--interval`、`--timeout`：仅首次作为默认值，之后以页面设置为准
+- `--once`、`--dry`
 
-## 应急
+## 覆盖范围
+
+- 判断依据是**发起请求的 agent**：`claude` → Anthropic，`codex` → OpenAI，`gemini`/`agy`/`antigravity` → Google，`grok` → xAI，`vibe` → Mistral。其他 agent 不受影响。
+- 只管经过 magpie 网关的请求；agent 绕过 magpie 直连时管不到。
+- 判断的是最近一次检测的线路，两次检测之间切了节点要等下一次检测。
+- probe 和 magpie 是不同进程；如果代理按进程分流，二者规则需一致。probe 能看到 magpie 自己的连接时会比较代理链，不一致记为「无法确认」。
+
+## 应急 / 卸载
 
 ```sh
-magpie plugin off magpie-egress-guard      # 先停拦截（或在页面关掉开关）
-launchctl bootout gui/$(id -u)/io.github.magpie-egress-guard
+magpie plugin off magpie-egress-guard                 # 立即停止拦截（或在页面关掉总开关）
+node bin/install-agent.mjs --uninstall                # 停止并删除后台检测
 magpie plugin rm magpie-egress-guard
 ```
 
-## 局限
+## 开发
 
-- 判定的是「最近一次检测时的线路」。两次检测之间（最多 60 秒）切了节点，要等下一次检测才会拦。
-- 只管经过 magpie 网关的请求；智能体绕过 magpie 直连上游时管不到。
-- Google 的出口是推断：同一条 mihomo 代理链上另一个 Cloudflare 主机看到的出口。代理链里有按目标做负载均衡的节点时，两个主机可能落在不同的出口 IP 上（国家通常一样）。
-- probe 是 node 进程，magpie 网关是 magpie 进程。mihomo 有按进程名的规则时两者可能走不同线路；只有 magpie 恰好有到该主机的活动连接时，才能发现这种差异。
-- 页面不能联网，「检测」依赖常驻 probe。probe 没在跑时按钮不起作用，结果过期后按 fail closed 全部拦截。
+改了 `egress-guard.middleware.js` 后运行 `node scripts/build-page.mjs`（页面用它生成的 `page/rules.js`，与中间件同一套判断）；`npm test` 会检查是否同步。
+
+## License
+
+MIT

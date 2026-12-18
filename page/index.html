@@ -6,6 +6,7 @@
 <title>出口拦截</title>
 <link rel="stylesheet" href="style.css">
 <script src="_magpie/bridge.js"></script>
+<script src="rules.js"></script>
 <script src="status.js"></script>
 <script src="app.js" defer></script>
 </head>
@@ -17,24 +18,23 @@
       <div class="row">
         <div class="label">
           <div class="t">拦截不安全出口</div>
-          <div class="d" id="guardDesc">受保护的智能体的出口位于中国大陆、香港、澳门，不在允许地区，或无法确认时，拦截请求。</div>
+          <div class="d">总开关。开启后，各 AI 按下面自己的规则判断，线路不符合时拒绝它的请求。</div>
         </div>
         <button type="button" class="switch" id="enabled" role="switch" aria-checked="false" aria-label="拦截不安全出口"><span></span></button>
       </div>
       <div class="row">
         <div class="label">
-          <div class="t">只允许这些地区</div>
-          <div class="d">国家代码，逗号分隔，例如 DE。留空不限（中国大陆、香港、澳门除外）。</div>
+          <div class="t">检测超时</div>
+          <div class="d">每次检测最多等这么久，失败后再重试。代理慢只会让检测变慢，不会被拦。</div>
         </div>
-        <input id="allow" type="text" spellcheck="false" autocomplete="off" placeholder="不限">
-      </div>
-      <div class="row">
-        <div class="label">
-          <div class="t">受保护的智能体</div>
-          <div class="d">只拦截这些智能体经过 magpie 的请求，按各自厂商的线路判断。</div>
+        <div class="inline">
+          <input id="timeoutSec" type="number" min="3" max="60" step="1"> 秒
+          <span class="sep"></span>
+          重试 <input id="retries" type="number" min="0" max="5" step="1"> 次
+          <span class="sep"></span>
+          每 <input id="interval" type="number" min="10" max="3600" step="5"> 秒检测
         </div>
       </div>
-      <div class="row agents" id="agents"></div>
       <div class="row status" id="status">
         <span class="ic" id="statusIc"></span>
         <div class="label">
@@ -48,14 +48,14 @@
 
   <section>
     <div class="head">
-      <h2>线路检测</h2>
+      <h2>各 AI 规则与线路</h2>
       <div class="tools">
         <span class="muted" id="checkedAt"></span>
         <button type="button" id="check"><span class="spin" aria-hidden="true">↻</span> 检测</button>
       </div>
     </div>
     <div id="vendors"></div>
-    <p class="note">后台检测每 <span id="interval">60</span> 秒运行一次（LaunchAgent io.github.magpie-egress-guard）。点「检测」会让它立即再测一次。</p>
+    <p class="note">条件都留空表示只要能确认出口就放行。设了的条件全部满足才放行；无法确认时按「无法确认时」处理。节点名可用 * 通配，线路经过其中任意一个即可。点「检测」会让后台检测立即再测一次。</p>
   </section>
 </main>
 </body>

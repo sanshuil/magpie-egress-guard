@@ -1,28 +1,94 @@
 {
   "name": "magpie-egress-guard",
-  "version": "0.2.0",
-  "description": "magpie gateway middleware + page: refuse Claude / Codex / Gemini requests when the measured egress is not in the allowed regions",
+  "version": "0.3.0",
+  "description": "magpie plugin: per-AI egress rules (region, proxy node, egress IP, colo); requests whose line does not match are rejected, with a line-check page",
   "type": "module",
   "license": "MIT",
-  "files": ["egress-guard.middleware.js", "bin/", "page/", "README.md"],
+  "files": [
+    "egress-guard.middleware.js",
+    "bin/",
+    "page/",
+    "scripts/",
+    "README.md",
+    "LICENSE"
+  ],
   "scripts": {
     "test": "node --test test/",
-    "probe": "node bin/probe.mjs --once"
+    "probe": "node bin/probe.mjs --once",
+    "build:page": "node scripts/build-page.mjs"
   },
   "magpie": {
     "middleware": "./egress-guard.middleware.js",
     "page": {
       "title": "Egress guard",
-      "titles": { "zh": "出口拦截", "zh-TW": "出口攔截" },
+      "titles": {
+        "zh": "出口拦截",
+        "zh-TW": "出口攔截"
+      },
       "file": "page/index.html",
       "icon": "page/icon.svg"
     },
     "options": {
       "enabled": true,
-      "allow": ["DE"],
-      "agents": ["claude", "claude-desktop", "codex"],
-      "maxAgeSec": 180,
-      "verdict": null
+      "probe": {
+        "interval": 60,
+        "timeoutSec": 15,
+        "retries": 2
+      },
+      "rules": {
+        "anthropic": {
+          "enabled": true,
+          "regionMode": "allow",
+          "regions": [
+            "DE"
+          ],
+          "nodes": [],
+          "ips": [],
+          "colos": [],
+          "unknown": "block"
+        },
+        "openai": {
+          "enabled": true,
+          "regionMode": "allow",
+          "regions": [
+            "DE"
+          ],
+          "nodes": [],
+          "ips": [],
+          "colos": [],
+          "unknown": "block"
+        },
+        "google": {
+          "enabled": false,
+          "regionMode": "deny",
+          "regions": [
+            "CN",
+            "HK",
+            "MO"
+          ],
+          "nodes": [],
+          "ips": [],
+          "colos": [],
+          "unknown": "block"
+        }
+      }
     }
+  },
+  "keywords": [
+    "magpie",
+    "magpie-plugin",
+    "egress",
+    "proxy",
+    "claude",
+    "codex",
+    "gemini"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/sanshuil/magpie-egress-guard.git"
+  },
+  "homepage": "https://github.com/sanshuil/magpie-egress-guard#readme",
+  "engines": {
+    "node": ">=20"
   }
 }

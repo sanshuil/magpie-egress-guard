@@ -1,97 +1,139 @@
 import { test } from "node:test"
 import assert from "node:assert/strict"
-import { decide, onRequest, vendorOf, regionAllowed } from "../egress-guard.middleware.js"
+import { decide, onRequest, rulesOf, check, ipMatches, validIpEntry, nodeMatches, maxAgeOf, probeOf, defaultRule } from "../egress-guard.middleware.js"
 import { parseTrace } from "../bin/probe.mjs"
 
 const now = 1_800_000_000_000
-const de = (extra = {}) => ({ reachable: true, confirmed: true, ok: true, loc: "DE", colo: "FRA", ip: "203.0.113.20", ...extra })
-const good = { anthropic: de(), openai: de(), google: de({ via: "api.x.ai" }) }
-const opts = (verdict, extra = {}) => ({ agents: ["claude", "codex", "gemini"], allow: ["DE"], maxAgeSec: 180, verdict, ...extra })
+const line = (extra = {}) => ({ reachable: true, confirmed: true, loc: "DE", colo: "FRA", ip: "203.0.113.20", chains: ["corp-proxy", "ai-group"], ...extra })
+const verdict = (vendors, at = now - 5000) => ({ checkedAt: at, vendors })
+const opts = (vendors, extra = {}) => ({ enabled: true, verdict: verdict(vendors), ...extra })
+const rule = (patch) => ({ ...defaultRule("anthropic"), ...patch })
 
-test("allows a guarded agent on a fresh passing line", () => {
-  assert.equal(decide(opts({ checkedAt: now - 5000, vendors: good }), "claude", "anthropic", now), null)
+// ---- defaults and migration -------------------------------------------------
+
+test("defaults: anthropic/openai allow DE and are on; others deny CN/HK/MO and are off", () => {
+  const r = rulesOf({})
+  for (const id of ["anthropic", "openai"]) assert.deepEqual([r[id].enabled, r[id].regionMode, r[id].regions, r[id].unknown], [true, "allow", ["DE"], "block"])
+  for (const id of ["google", "xai", "mistral"]) assert.deepEqual([r[id].enabled, r[id].regionMode, r[id].regions], [false, "deny", ["CN", "HK", "MO"]])
 })
 
-test("rejects with no verdict (fail closed)", () => {
-  assert.match(decide(opts(null), "claude", "anthropic", now), /no line check/)
+test("the old single setting becomes per-vendor rules", () => {
+  const r = rulesOf({ allow: ["de", "nl"], agents: ["claude", "gemini"] })
+  assert.equal(r.anthropic.enabled, true)
+  assert.equal(r.google.enabled, true)
+  assert.equal(r.openai.enabled, false)
+  assert.deepEqual([r.google.regionMode, r.google.regions], ["allow", ["DE", "NL"]])
+  const any = rulesOf({ allow: [] })
+  assert.deepEqual([any.anthropic.regionMode, any.anthropic.regions], ["deny", ["CN", "HK", "MO"]])
 })
 
-test("rejects a stale verdict", () => {
-  assert.match(decide(opts({ checkedAt: now - 600_000, vendors: good }), "claude", "anthropic", now), /600s old/)
+test("rules given win over the old setting and are cleaned", () => {
+  const r = rulesOf({ allow: ["NL"], rules: { anthropic: { regions: [" de "], nodes: [" corp-proxy ", ""], unknown: "pass", regionMode: "x" } } })
+  assert.deepEqual(r.anthropic.regions, ["DE"])
+  assert.deepEqual(r.anthropic.nodes, ["corp-proxy"])
+  assert.equal(r.anthropic.unknown, "pass")
+  assert.equal(r.anthropic.regionMode, "allow")
 })
 
-test("rejects a line outside the allowed regions", () => {
-  const vendors = { ...good, anthropic: de({ loc: "US", colo: "LAX", ip: "1.2.3.4" }) }
-  const why = decide(opts({ checkedAt: now, vendors }), "claude", "anthropic", now)
-  assert.match(why, /anthropic egress US\/LAX \(1\.2\.3\.4\) is not in DE/)
+// ---- conditions -------------------------------------------------------------
+
+test("region allow / deny", () => {
+  assert.equal(check(rule({}), line(), "").state, "ok")
+  assert.match(check(rule({}), line({ loc: "US" }), "").why, /不在允许地区 DE/)
+  const deny = rule({ regionMode: "deny", regions: ["CN", "HK", "MO"] })
+  assert.equal(check(deny, line({ loc: "US" }), "").state, "ok")
+  assert.equal(check(deny, line({ loc: "HK" }), "").state, "block")
+  assert.equal(check(rule({ regions: [] }), line({ loc: "CN" }), "").state, "ok")
 })
 
-test("codex is checked against the openai line", () => {
-  const vendors = { ...good, openai: { reachable: false, confirmed: false, loc: "", error: "ETIMEDOUT" } }
-  assert.match(decide(opts({ checkedAt: now, vendors }), "codex", "responses", now), /openai.*ETIMEDOUT/)
-  assert.equal(decide(opts({ checkedAt: now, vendors }), "claude", "anthropic", now), null)
+test("node: the chain must contain one of the names (exact or glob)", () => {
+  assert.equal(check(rule({ nodes: ["corp-proxy"] }), line(), "").state, "ok")
+  assert.equal(check(rule({ nodes: ["corp-*"] }), line(), "").state, "ok")
+  const r = check(rule({ nodes: ["other-node"] }), line(), "")
+  assert.equal(r.state, "block")
+  assert.deepEqual(r.failed, ["node"])
+  assert.match(r.why, /ai-group → corp-proxy 不经过 other-node/)
+  // no chain recorded (no mihomo): unknown, not ok
+  assert.equal(check(rule({ nodes: ["corp-proxy"] }), line({ chains: [] }), "").state, "unknown")
 })
 
-test("gemini is checked against the google line, and an unconfirmed egress blocks", () => {
-  assert.equal(decide(opts({ checkedAt: now, vendors: good }), "gemini", "gemini", now), null)
-  const vendors = { ...good, google: { reachable: true, confirmed: false, loc: "", error: "no Cloudflare host found on the same line" } }
-  assert.match(decide(opts({ checkedAt: now, vendors }), "gemini", "gemini", now), /google egress could not be confirmed/)
+test("ip / CIDR, v4 and v6", () => {
+  assert.equal(check(rule({ ips: ["203.0.113.0/24"] }), line(), "").state, "ok")
+  assert.equal(check(rule({ ips: ["203.0.113.20"] }), line(), "").state, "ok")
+  assert.equal(check(rule({ ips: ["198.51.100.0/24"] }), line(), "").state, "block")
+  assert.equal(check(rule({ ips: ["2001:db8::/32"] }), line({ ip: "2001:db8:1::5" }), "").state, "ok")
+  assert.equal(check(rule({ ips: ["2001:db8::/32"] }), line({ ip: "2001:dead::1" }), "").state, "block")
+  assert.equal(ipMatches("203.0.113.20", "2001:db8::/32"), false)
+  assert.equal(ipMatches("10.1.2.3", "10.0.0.0/8"), true)
+  assert.equal(ipMatches("::ffff:10.1.2.3", "::ffff:10.0.0.0/104"), true)
+  assert.equal(validIpEntry("203.0.113.0/24"), true)
+  assert.equal(validIpEntry("203.0.113.0/33"), false)
+  assert.equal(validIpEntry("example.com"), false)
 })
 
-test("a google line that was not measured blocks gemini", () => {
-  const vendors = { anthropic: de(), openai: de() }
-  assert.match(decide(opts({ checkedAt: now, vendors }), "gemini", "gemini", now), /google line was not checked/)
+test("colo", () => {
+  assert.equal(check(rule({ colos: ["FRA"] }), line(), "").state, "ok")
+  assert.equal(check(rule({ colos: ["AMS"] }), line(), "").state, "block")
 })
 
-test("agents not in the list are not touched", () => {
-  assert.equal(decide(opts(null), "opencode", "chat", now), null)
-  assert.equal(decide(opts(null), undefined, "anthropic", now), null)
-  assert.equal(decide(opts(null, { agents: ["claude"] }), "codex", "responses", now), null)
+test("every set condition must hold, and each failure is named", () => {
+  const r = check(rule({ nodes: ["nope"], ips: ["198.51.100.0/24"] }), line({ loc: "US" }), "")
+  assert.deepEqual(r.failed, ["region", "ip", "node"])
 })
 
-test("enabled:false lets everything through", () => {
-  assert.equal(decide(opts(null, { enabled: false }), "claude", "anthropic", now), null)
+test("nodeMatches", () => {
+  assert.equal(nodeMatches("DE-01 Frankfurt", "DE-*"), true)
+  assert.equal(nodeMatches("a.b", "a.b"), true)
+  assert.equal(nodeMatches("axb", "a.b"), false)
 })
 
-test("allow comes from options, then the verdict, and [] means not CN/HK/MO", () => {
-  const vendors = { ...good, anthropic: de({ loc: "US" }) }
-  // options' allow wins over the verdict's
-  assert.equal(decide(opts({ checkedAt: now, allow: ["DE"], vendors }, { allow: ["US"] }), "claude", "anthropic", now), null)
-  // an older options with only the verdict's allow
-  const o = opts({ checkedAt: now, allow: ["DE"], vendors })
-  delete o.allow
-  assert.match(decide(o, "claude", "anthropic", now), /not in DE/)
-  // empty: anything but CN/HK/MO
-  assert.equal(decide(opts({ checkedAt: now, vendors }, { allow: [] }), "claude", "anthropic", now), null)
-  const hk = { ...good, anthropic: de({ loc: "HK", colo: "HKG" }) }
-  assert.match(decide(opts({ checkedAt: now, vendors: hk }, { allow: [] }), "claude", "anthropic", now), /HK\/HKG.*anything but CN\/HK\/MO/)
+// ---- unknown policy, staleness, timing --------------------------------------
+
+test("unreachable or unconfirmed lines follow the unknown policy", () => {
+  const down = opts({ anthropic: { reachable: false, error: "ECONNRESET" } })
+  assert.match(decide(down, "claude", "anthropic", now), /无法确认.*ECONNRESET/)
+  const pass = { ...down, rules: { anthropic: { unknown: "pass" } } }
+  assert.equal(decide(pass, "claude", "anthropic", now), null)
+  // a set condition that fails still blocks with unknown: pass
+  const wrong = opts({ anthropic: line({ loc: "US" }) }, { rules: { anthropic: { unknown: "pass" } } })
+  assert.match(decide(wrong, "claude", "anthropic", now), /不符合规则/)
 })
 
-test("the guard decides by region itself, not by the probe's ok", () => {
-  // the probe measured with allow DE (ok true); the page then narrowed to NL
-  assert.match(decide(opts({ checkedAt: now, vendors: good }, { allow: ["NL"] }), "claude", "anthropic", now), /not in NL/)
+test("no verdict or a stale one is unknown", () => {
+  assert.match(decide({}, "claude", "anthropic", now), /还没有检测结果/)
+  const old = { verdict: verdict({ anthropic: line() }, now - 3_600_000) }
+  assert.match(decide(old, "claude", "anthropic", now), /已过期/)
 })
 
-test("vendorOf maps magpie's agent ids", () => {
-  assert.equal(vendorOf("claude-desktop"), "anthropic")
-  assert.equal(vendorOf("agy"), "google")
-  assert.equal(vendorOf("antigravity"), "google")
-  assert.equal(vendorOf("grok"), "xai")
-  assert.equal(vendorOf("vibe"), "mistral")
-  assert.equal(vendorOf("someone", "gemini"), "google")
-  assert.equal(vendorOf("someone", "other"), null)
+test("maxAge allows for slow checks with retries", () => {
+  assert.equal(maxAgeOf({}), 2 * 60 + 15 * 3 + 30)
+  assert.equal(maxAgeOf({ probe: { interval: 60, timeoutSec: 60, retries: 5 } }), 120 + 360 + 30)
+  assert.equal(maxAgeOf({ maxAgeSec: 999 }), 999)
+  assert.deepEqual(probeOf({ probe: { timeoutSec: 600, retries: -1 } }), { interval: 60, timeoutSec: 60, retries: 0 })
 })
 
-test("regionAllowed", () => {
-  assert.equal(regionAllowed("de", ["DE"]), true)
-  assert.equal(regionAllowed("", []), false)
-  assert.equal(regionAllowed("CN", []), false)
-  assert.equal(regionAllowed("JP", []), true)
+// ---- decide / onRequest -----------------------------------------------------
+
+test("each vendor is judged by its own rule", () => {
+  const o = opts({ anthropic: line(), openai: line(), google: line({ loc: "US" }) }, { rules: { google: { enabled: true } } })
+  assert.equal(decide(o, "claude", "anthropic", now), null)
+  assert.equal(decide(o, "codex", "responses", now), null)
+  assert.equal(decide(o, "gemini", "gemini", now), null) // deny CN/HK/MO, US is fine
+  const strict = { ...o, rules: { google: { enabled: true, regionMode: "allow", regions: ["DE"] } } }
+  assert.match(decide(strict, "gemini", "gemini", now), /google 线路不符合规则/)
 })
 
-test("onRequest calls ctx.reject and keeps the body", () => {
+test("a vendor whose rule is off, unknown agents and the main switch let requests through", () => {
+  const o = opts({})
+  assert.equal(decide(o, "gemini", "gemini", now), null) // google off by default
+  assert.equal(decide(o, "opencode", "chat", now), null)
+  assert.equal(decide(o, undefined, "anthropic", now), null)
+  assert.equal(decide({ ...o, enabled: false }, "claude", "anthropic", now), null)
+})
+
+test("onRequest calls ctx.reject with 403 and keeps the body", () => {
   let got = null
-  const ctx = { agent: "claude", protocol: "anthropic", options: opts(null), reject: (s, m) => (got = [s, m]) }
+  const ctx = { agent: "claude", protocol: "anthropic", options: {}, reject: (s, m) => (got = [s, m]) }
   assert.equal(onRequest({ model: "x" }, ctx), undefined)
   assert.equal(got[0], 403)
 })
@@ -99,4 +141,10 @@ test("onRequest calls ctx.reject and keeps the body", () => {
 test("parseTrace reads Cloudflare's trace", () => {
   const kv = parseTrace("fl=1\nip=203.0.113.20\ncolo=FRA\nloc=DE\n")
   assert.deepEqual([kv.ip, kv.colo, kv.loc], ["203.0.113.20", "FRA", "DE"])
+})
+
+test("a carried line ages from its own check", () => {
+  const carried = (age) => opts({ anthropic: line({ carried: true, checkedAt: now - age * 1000, lastError: "ECONNRESET" }) })
+  assert.equal(decide(carried(60), "claude", "anthropic", now), null)
+  assert.match(decide(carried(3600), "claude", "anthropic", now), /都没测通.*ECONNRESET/)
 })

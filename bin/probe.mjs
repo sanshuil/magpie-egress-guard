@@ -30,10 +30,11 @@
 //   node bin/probe.mjs --interval 60     keep checking (what the LaunchAgent runs)
 //   node bin/probe.mjs --once --dry      check and print, write nothing
 //
-// flags: --allow DE[,..] and --agents a,b seed options that have none
-//        --proxy host:port | none   (default: the macOS system HTTPS proxy)
+// flags: --proxy host:port | none   (default: the macOS system HTTPS proxy)
 //        --mihomo <unix socket>     --plugin magpie-egress-guard
-//        --magpie <path to magpie>  --timeout 8000  --max-age 180
+//        --magpie <path to magpie>
+//        --interval / --timeout (ms) seed options.probe the first time;
+//        after that the page's settings (options.probe) are used
 
 import { execFileSync } from "node:child_process"
 import { existsSync, statSync } from "node:fs"
@@ -43,6 +44,7 @@ import net from "node:net"
 import tls from "node:tls"
 import os from "node:os"
 import path from "node:path"
+import { rulesOf, probeOf, check, maxAgeOf } from "../egress-guard.middleware.js"
 
 export const VENDORS = {
   anthropic: { name: "Anthropic", host: "api.anthropic.com", trace: true },
@@ -56,14 +58,9 @@ export const VENDORS = {
 // chain as a vendor whose host has no trace.
 export const EXTRA_TRACE_HOSTS = ["grok.com", "x.ai", "chat.mistral.ai", "www.cloudflare.com", "one.one.one.one"]
 
-const NEVER = ["CN", "HK", "MO"]
-const DEFAULT_AGENTS = ["claude", "claude-desktop", "codex"]
 
 function args(argv) {
   const o = {
-    allow: null,
-    agents: null,
-    maxAge: 180,
     interval: 0,
     once: false,
     dry: false,
@@ -72,15 +69,12 @@ function args(argv) {
     proxy: "",
     mihomo: "",
     optionsFile: path.join(os.homedir(), ".config", "magpie", "plugins.json"),
-    timeout: 8000,
+    timeout: 0,
   }
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i]
     const next = () => argv[++i] ?? ""
-    if (a === "--allow") o.allow = splitList(next()).map((s) => s.toUpperCase())
-    else if (a === "--agents") o.agents = splitList(next())
-    else if (a === "--max-age") o.maxAge = Number(next())
-    else if (a === "--interval") o.interval = Number(next())
+    if (a === "--interval") o.interval = Number(next())
     else if (a === "--once") o.once = true
     else if (a === "--dry") o.dry = true
     else if (a === "--plugin") o.plugin = next()
@@ -98,7 +92,6 @@ function args(argv) {
   return o
 }
 
-const splitList = (s) => String(s).split(",").map((x) => x.trim()).filter(Boolean)
 
 function magpieBin(given) {
   for (const p of [given, process.env.MAGPIE_BIN, "/Applications/magpie.app/Contents/MacOS/magpie"]) {
@@ -114,12 +107,6 @@ export function parseTrace(text) {
     if (i > 0) kv[line.slice(0, i).trim()] = line.slice(i + 1).trim()
   }
   return kv
-}
-
-export function regionAllowed(loc, allow) {
-  const l = String(loc || "").toUpperCase()
-  if (!l) return false
-  return allow && allow.length ? allow.includes(l) : !NEVER.includes(l)
 }
 
 // ---- the local proxy and mihomo ------------------------------------------
@@ -305,8 +292,23 @@ function traceOf(r) {
 
 // measure checks every vendor and gives the verdict the middleware reads.
 // fetcher is fetchOn, or a stand-in for the tests.
-export async function measure(opts = {}, fetcher = fetchOn) {
-  const ctx = { proxy: opts.proxy || "", sock: opts.sock || "", timeout: opts.timeout || 8000 }
+// withRetries asks again after a failure: a slow or flaky proxy is not a
+// wrong line. Only the last try's failure counts.
+export function withRetries(fetcher, retries, gapMs = 3000) {
+  return async (host, p, ctx) => {
+    let r
+    for (let i = 0; i <= retries; i++) {
+      if (i && gapMs) await new Promise((res) => setTimeout(res, gapMs))
+      r = await fetcher(host, p, ctx)
+      if (!r.error) return { ...r, tries: i + 1 }
+    }
+    return { ...r, tries: retries + 1 }
+  }
+}
+
+export async function measure(opts = {}, rawFetcher = fetchOn) {
+  const ctx = { proxy: opts.proxy || "", sock: opts.sock || "", timeout: opts.timeout || 15000 }
+  const fetcher = withRetries(rawFetcher, Number.isInteger(opts.retries) ? opts.retries : 2, opts.retryGapMs ?? 3000)
   const names = Object.keys(VENDORS)
   const first = await Promise.all(
     names.map((n) => fetcher(VENDORS[n].host, VENDORS[n].trace ? "/cdn-cgi/trace" : "/", ctx)),
@@ -339,6 +341,7 @@ export async function measure(opts = {}, fetcher = fetchOn) {
       reachable: !r.error,
       status: r.status,
       ms: r.ms,
+      tries: r.tries || 1,
       chains: r.chains || [],
       rule: r.rule ? r.rule + (r.payload ? "," + r.payload : "") : "",
       confirmed: false,
@@ -386,10 +389,15 @@ export async function measure(opts = {}, fetcher = fetchOn) {
         v.error = "magpie goes out on " + mine.map((c) => c.join(" < ")).join(" / ") + ", not the checked " + v.chains.join(" < ")
       }
     }
-    v.ok = v.reachable && v.confirmed && regionAllowed(v.loc, opts.allow || [])
     vendors[n] = v
   }
-  return { checkedAt: Date.now(), allow: opts.allow || [], proxy: ctx.proxy, controller: !!ctx.sock, vendors }
+  const at = Date.now()
+  for (const n of names) if (vendors[n].reachable) vendors[n].checkedAt = at
+  const verdict = { checkedAt: at, proxy: ctx.proxy, controller: !!ctx.sock, vendors }
+  // for the log only; the middleware decides with the rules it has then
+  const rules = opts.rules || rulesOf({})
+  for (const n of names) vendors[n].state = rules[n].enabled ? check(rules[n], vendors[n], "").state : "off"
+  return verdict
 }
 
 // ---- options ---------------------------------------------------------------
@@ -404,15 +412,39 @@ function readOptions(o) {
   }
 }
 
-// merged keeps what the page set and seeds what is missing.
+// carryForward: a vendor this check couldn't reach keeps the line the last
+// check confirmed for it, while that is younger than maxAge. A blip on a
+// flaky proxy is not a wrong line; a reached line that is wrong replaces
+// it at once. The middleware ages it by its own checkedAt.
+export function carryForward(prev, verdict, maxAgeSec) {
+  if (!prev || !prev.vendors) return verdict
+  for (const [id, v] of Object.entries(verdict.vendors)) {
+    if (v.reachable) continue
+    const old = prev.vendors[id]
+    if (!old || !old.reachable || !old.confirmed) continue
+    const at = old.checkedAt || prev.checkedAt
+    if (!(at > 0) || verdict.checkedAt - at > maxAgeSec * 1000) continue
+    verdict.vendors[id] = { ...old, checkedAt: at, carried: true, lastError: v.error, tries: v.tries }
+  }
+  return verdict
+}
+
+// merged keeps what the page set, turns the old single setting into
+// per-vendor rules once, and seeds what is missing.
 export function merged(current, o, verdict) {
   const cur = current && typeof current === "object" ? current : {}
   const next = { ...cur }
   if (typeof next.enabled !== "boolean") next.enabled = true
-  if (!Array.isArray(next.allow)) next.allow = o.allow || cur.verdict?.allow || ["DE"]
-  if (!Array.isArray(next.agents)) next.agents = o.agents || DEFAULT_AGENTS
-  if (!(next.maxAgeSec > 0)) next.maxAgeSec = o.maxAge || 180
-  next.probe = { interval: o.interval || 0 }
+  next.rules = rulesOf(cur)
+  delete next.allow
+  delete next.agents
+  delete next.maxAgeSec
+  const p = probeOf(cur)
+  if (!cur.probe || !Number.isFinite(cur.probe.timeoutSec)) {
+    if (o.timeout) p.timeoutSec = Math.round(o.timeout / 1000)
+    if (o.interval > 0) p.interval = o.interval
+  }
+  next.probe = p
   if (verdict) next.verdict = verdict
   return next
 }
@@ -424,19 +456,23 @@ function write(o, options) {
 function line(verdict) {
   const t = new Date(verdict.checkedAt).toISOString()
   const parts = Object.entries(verdict.vendors).map(([n, r]) =>
-    `${n}=${!r.reachable ? "FAIL" : !r.confirmed ? "UNSURE" : r.ok ? "PASS" : "BLOCK"} ${r.loc || "?"}/${r.colo || "?"} ${r.ip || ""} ${r.ms}ms` +
-    (r.chains?.length ? " [" + r.chains.join("<") + "]" : "") + (r.via && r.via !== r.host ? " via " + r.via : "") + (r.error ? " " + r.error : ""))
-  return `${t} allow=${verdict.allow.join(",") || "!CN,HK,MO"} proxy=${verdict.proxy || "none"} ${parts.join(" | ")}`
+    `${n}=${({ ok: "PASS", block: "BLOCK", off: "off", unknown: r.reachable ? "UNSURE" : "FAIL" })[r.state] || "?"} ${r.loc || "?"}/${r.colo || "?"} ${r.ip || ""} ${r.ms}ms${r.tries > 1 ? " x" + r.tries : ""}` +
+    (r.chains?.length ? " [" + r.chains.join("<") + "]" : "") + (r.via && r.via !== r.host ? " via " + r.via : "") + (r.carried ? " (kept last line; now " + r.lastError + ")" : "") + (r.error ? " " + r.error : ""))
+  return `${t} proxy=${verdict.proxy || "none"} ${parts.join(" | ")}`
 }
 
 async function tick(o, requestedAt) {
   const before = readOptions(o)
-  const allow = Array.isArray(before?.allow) ? before.allow : o.allow || before?.verdict?.allow || ["DE"]
+  const p = probeOf(before || {})
   const proxy = o.proxy === "none" ? "" : o.proxy || systemProxy()
-  const verdict = await measure({ allow, proxy, sock: mihomoSocket(o.mihomo), timeout: o.timeout })
+  const timeout = before?.probe?.timeoutSec ? p.timeoutSec * 1000 : o.timeout || p.timeoutSec * 1000
+  const rules = rulesOf(before || {})
+  const verdict = carryForward(before?.verdict, await measure({ rules, proxy, sock: mihomoSocket(o.mihomo), timeout, retries: p.retries }), maxAgeOf(before || {}))
+  for (const [n, v] of Object.entries(verdict.vendors)) if (v.carried) v.state = rules[n].enabled ? check(rules[n], v, "").state : "off"
   if (requestedAt) verdict.requestedAt = requestedAt
   console.log(line(verdict))
-  if (o.dry) return Object.values(verdict.vendors).every((r) => r.ok)
+  const fine = () => Object.values(verdict.vendors).every((r) => r.state !== "block")
+  if (o.dry) return fine()
   try {
     // read again just before writing, so a change the page made while we
     // measured stands
@@ -446,7 +482,7 @@ async function tick(o, requestedAt) {
     console.error("writing plugin options failed: " + (e.stderr?.toString().trim() || e.message))
     return false
   }
-  return Object.values(verdict.vendors).every((r) => r.ok)
+  return fine()
 }
 
 async function main() {
@@ -470,7 +506,9 @@ async function main() {
       console.error("check failed: " + (e?.stack || e))
     }
     running = false
-    nextAt = Date.now() + o.interval * 1000
+    const cur = readOptions(o)
+    const every = cur?.probe?.interval ? probeOf(cur).interval : o.interval
+    nextAt = Date.now() + every * 1000
     if (again) {
       const r = again > 0 ? again : 0
       again = 0
