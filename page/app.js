@@ -224,7 +224,8 @@
     const unk = el("label", "field")
     unk.append(el("span", "k", "无法确认时"), select(spec.id, "unknown", rule.unknown, [["block", "拦截"], ["pass", "放行"]]))
     box.append(unk)
-    c.append(box)
+    // an AI that isn't guarded shows its line only, not a rule it doesn't use
+    if (rule.enabled) c.append(box)
     return c
   }
 
