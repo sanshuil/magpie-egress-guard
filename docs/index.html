@@ -1,0 +1,245 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="description" content="magpie-egress-guard：给 Claude、Codex、Gemini、Grok、Mistral 分别设置出口规则，线路不符就拒绝请求。">
+  <meta name="theme-color" content="#0b1020">
+  <meta property="og:title" content="magpie-egress-guard · AI 出口护栏">
+  <meta property="og:description" content="给每个 AI 单独设置地区、节点、出口 IP 和机房规则；慢一点没关系，走错节点就拦。">
+  <meta property="og:type" content="website">
+  <title>magpie-egress-guard · AI 出口护栏</title>
+  <style>
+    :root {
+      --bg: #0b1020; --card: rgba(255,255,255,.045); --card-strong: rgba(255,255,255,.075);
+      --line: rgba(255,255,255,.11); --text: #eef2ff; --muted: #a8b3cf;
+      --accent: #7dd3fc; --accent-2: #c4b5fd; --good: #6ee7b7; --warn: #fcd34d;
+      --radius: 18px; --shadow: 0 24px 70px rgba(0,0,0,.35);
+    }
+    * { box-sizing: border-box; }
+    html { scroll-behavior: smooth; }
+    body {
+      margin: 0; color: var(--text);
+      background: radial-gradient(1100px 600px at 12% -10%, rgba(125,211,252,.14), transparent 60%), radial-gradient(900px 500px at 90% 8%, rgba(196,181,253,.13), transparent 60%), var(--bg);
+      font: 15px/1.7 -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+      -webkit-font-smoothing: antialiased;
+    }
+    a { color: var(--accent); text-decoration: none; }
+    a:hover { text-decoration: underline; }
+    code, pre { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+    code { font-size: .92em; color: #dbeafe; background: rgba(125,211,252,.1); border: 1px solid rgba(125,211,252,.16); border-radius: 6px; padding: .12em .42em; }
+    pre { margin: 0; overflow: auto; }
+    pre code { display: block; padding: 18px; background: #080d1c; border: 1px solid var(--line); border-radius: 14px; color: #dbeafe; }
+    .wrap { width: min(1120px, calc(100% - 40px)); margin: 0 auto; }
+    header { position: sticky; top: 0; z-index: 20; backdrop-filter: blur(16px); background: rgba(11,16,32,.78); border-bottom: 1px solid var(--line); }
+    nav { height: 64px; display: flex; align-items: center; justify-content: space-between; gap: 20px; }
+    .brand { display: flex; align-items: center; gap: 10px; color: var(--text); font-weight: 700; }
+    .brand:hover { text-decoration: none; }
+    .brand-mark { width: 30px; height: 30px; display: grid; place-items: center; border-radius: 9px; color: #08101f; font-weight: 900; background: linear-gradient(135deg, var(--accent), var(--accent-2)); box-shadow: 0 0 24px rgba(125,211,252,.3); }
+    .nav-links { display: flex; gap: 22px; align-items: center; color: var(--muted); font-size: 13px; }
+    .nav-links a { color: var(--muted); }
+    .nav-links a:hover { color: var(--text); text-decoration: none; }
+    .gh-button { border: 1px solid var(--line); padding: 7px 12px; border-radius: 999px; color: var(--text) !important; }
+    main { padding-bottom: 90px; }
+    .hero { padding: 92px 0 58px; display: grid; grid-template-columns: minmax(0,1.15fr) minmax(300px,.85fr); gap: 54px; align-items: center; }
+    .eyebrow { color: var(--accent); font-size: 12px; font-weight: 700; letter-spacing: .16em; text-transform: uppercase; }
+    h1 { font-size: clamp(38px,6vw,68px); line-height: 1.06; letter-spacing: -.035em; margin: 16px 0 22px; }
+    h1 .grad { background: linear-gradient(120deg, var(--accent), var(--accent-2)); -webkit-background-clip: text; background-clip: text; color: transparent; }
+    .lead { color: var(--muted); font-size: 18px; max-width: 660px; margin: 0 0 30px; }
+    .actions { display: flex; flex-wrap: wrap; gap: 12px; align-items: center; }
+    .btn { display: inline-flex; align-items: center; gap: 8px; padding: 11px 18px; border-radius: 12px; border: 1px solid var(--line); color: var(--text); background: var(--card); font-weight: 650; transition: transform .15s ease, border-color .15s ease; }
+    .btn:hover { transform: translateY(-2px); text-decoration: none; border-color: rgba(125,211,252,.5); }
+    .btn.primary { color: #04101f; border-color: transparent; background: linear-gradient(135deg, var(--accent), var(--accent-2)); }
+    .chips { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 24px; }
+    .chip { border: 1px solid var(--line); border-radius: 999px; padding: 5px 10px; color: var(--muted); font-size: 12px; background: rgba(255,255,255,.03); }
+    .hero-card { border: 1px solid var(--line); border-radius: 26px; background: linear-gradient(180deg, rgba(255,255,255,.07), rgba(255,255,255,.02)); padding: 18px; box-shadow: var(--shadow); transform: rotate(1deg); }
+    .window-bar { display: flex; gap: 7px; padding: 4px 4px 14px; }
+    .window-bar i { width: 10px; height: 10px; border-radius: 50%; background: #fb7185; }
+    .window-bar i:nth-child(2) { background: #fbbf24; }
+    .window-bar i:nth-child(3) { background: #34d399; }
+    .mini-card { border: 1px solid var(--line); border-radius: 14px; padding: 14px; background: rgba(8,13,28,.75); margin-top: 10px; }
+    .mini-top { display: flex; justify-content: space-between; gap: 10px; align-items: center; font-weight: 700; }
+    .badge { border-radius: 999px; font-size: 11px; padding: 3px 9px; border: 1px solid rgba(110,231,183,.35); color: var(--good); background: rgba(110,231,183,.08); }
+    .badge.off { color: var(--muted); border-color: var(--line); background: rgba(255,255,255,.03); }
+    .path { display: flex; align-items: center; gap: 8px; margin: 14px 0 8px; color: var(--muted); font-size: 12px; }
+    .path span { flex: 1; text-align: center; border: 1px dashed var(--line); border-radius: 10px; padding: 8px 5px; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .path b { color: var(--text); display: block; font-size: 13px; }
+    .rule-line { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 10px; }
+    .rule-line em { font-style: normal; color: var(--muted); border: 1px solid var(--line); border-radius: 7px; padding: 3px 8px; font-size: 11px; }
+    section { padding: 62px 0; border-top: 1px solid var(--line); }
+    h2 { font-size: clamp(26px,4vw,40px); letter-spacing: -.02em; margin: 0 0 12px; }
+    .section-lead { color: var(--muted); max-width: 760px; margin: 0 0 30px; font-size: 16px; }
+    .features { display: grid; grid-template-columns: repeat(auto-fit,minmax(240px,1fr)); gap: 16px; }
+    .feature { border: 1px solid var(--line); border-radius: var(--radius); padding: 22px; background: var(--card); }
+    .feature h3 { margin: 12px 0 8px; font-size: 17px; }
+    .feature p { color: var(--muted); margin: 0; font-size: 14px; }
+    .icon { width: 38px; height: 38px; display: grid; place-items: center; border-radius: 11px; background: rgba(125,211,252,.1); border: 1px solid rgba(125,211,252,.2); color: var(--accent); font-weight: 800; }
+    .flow { display: grid; grid-template-columns: repeat(4,1fr); gap: 12px; margin-top: 28px; }
+    .step { border: 1px solid var(--line); border-radius: 16px; padding: 18px; background: var(--card-strong); }
+    .step .num { color: var(--accent); font-weight: 800; font-size: 12px; }
+    .step h4 { margin: 8px 0 6px; font-size: 15px; }
+    .step p { color: var(--muted); font-size: 13px; margin: 0; }
+    table { width: 100%; border-collapse: collapse; border: 1px solid var(--line); border-radius: 14px; overflow: hidden; }
+    th, td { text-align: left; padding: 13px 15px; border-bottom: 1px solid var(--line); vertical-align: top; }
+    th { color: var(--text); background: rgba(255,255,255,.05); font-size: 13px; }
+    td { color: var(--muted); font-size: 14px; }
+    tr:last-child td { border-bottom: 0; }
+    .two { display: grid; grid-template-columns: 1fr 1fr; gap: 22px; align-items: start; }
+    .panel { border: 1px solid var(--line); border-radius: var(--radius); background: var(--card); padding: 22px; }
+    .panel h3 { margin: 0 0 12px; font-size: 18px; }
+    .panel p { color: var(--muted); font-size: 14px; }
+    .good { color: var(--good); }
+    .warn { color: var(--warn); }
+    .code-head { display: flex; justify-content: space-between; align-items: center; gap: 12px; margin-bottom: 8px; }
+    .code-head h3 { margin: 0; font-size: 16px; }
+    button.copy { border: 1px solid var(--line); color: var(--muted); background: rgba(255,255,255,.04); border-radius: 8px; padding: 5px 9px; font-size: 12px; cursor: pointer; }
+    button.copy:hover { color: var(--text); border-color: rgba(125,211,252,.45); }
+    details { border: 1px solid var(--line); border-radius: 14px; padding: 14px 16px; background: var(--card); margin-top: 10px; }
+    summary { cursor: pointer; font-weight: 650; }
+    details p { color: var(--muted); font-size: 14px; margin-bottom: 0; }
+    footer { border-top: 1px solid var(--line); padding: 28px 0; color: var(--muted); font-size: 13px; }
+    footer .wrap { display: flex; justify-content: space-between; gap: 16px; flex-wrap: wrap; }
+    @media (max-width: 900px) {
+      .hero { grid-template-columns: 1fr; padding-top: 64px; }
+      .hero-card { transform: none; max-width: 560px; }
+      .flow { grid-template-columns: repeat(2,1fr); }
+      .two { grid-template-columns: 1fr; }
+    }
+    @media (max-width: 620px) {
+      .wrap { width: min(100% - 26px,1120px); }
+      .nav-links a:not(.gh-button) { display: none; }
+      .hero { padding-top: 48px; }
+      .flow { grid-template-columns: 1fr; }
+      th, td { padding: 10px; font-size: 13px; }
+      .path { gap: 4px; }
+    }
+  </style>
+</head>
+<body>
+  <header>
+    <div class="wrap nav">
+      <a class="brand" href="#top"><span class="brand-mark">E</span> magpie-egress-guard</a>
+      <div class="nav-links">
+        <a href="#features">能力</a><a href="#how">原理</a><a href="#install">安装</a><a href="#rules">规则</a>
+        <a class="gh-button" href="https://github.com/sanshuil/magpie-egress-guard">GitHub</a>
+      </div>
+    </div>
+  </header>
+  <main id="top">
+    <div class="wrap hero">
+      <div>
+        <div class="eyebrow">magpie plugin · AI egress guard</div>
+        <h1>慢一点没关系，<br><span class="grad">别走错节点。</span></h1>
+        <p class="lead">给 Claude、Codex、Gemini、Grok、Mistral 分别设置出口规则：地区、节点、出口 IP、机房。线路不符合就拒绝请求，线路慢就等下一次检测，不误伤。</p>
+        <div class="actions"><a class="btn primary" href="#install">开始安装 →</a><a class="btn" href="https://github.com/sanshuil/magpie-egress-guard">查看源码</a></div>
+        <div class="chips"><span class="chip">每条 AI 独立规则</span><span class="chip">按节点 / IP / 地区判断</span><span class="chip">超时与重试可调</span><span class="chip">magpie 应用内页面</span><span class="chip">MIT</span></div>
+      </div>
+      <div class="hero-card" aria-label="插件页面示意">
+        <div class="window-bar"><i></i><i></i><i></i></div>
+        <div class="mini-card">
+          <div class="mini-top"><span>Anthropic <span class="muted">Claude Code</span></span><span class="badge">✓ 连通</span></div>
+          <div class="path"><span><b>本机</b>系统代理</span><b>→</b><span><b>本地代理</b>代理链</span><b>→</b><span><b>203.0.113.10</b>德国 · FRA</span><b>→</b><span><b>api.anthropic.com</b>3.5 s</span></div>
+          <div class="rule-line"><em>地区 只允许 DE</em><em>节点 corp-proxy</em><em>出口 IP 203.0.113.0/24</em><em>无法确认时 拦截</em></div>
+        </div>
+        <div class="mini-card">
+          <div class="mini-top"><span>Google Gemini</span><span class="badge off">连通 · 未保护</span></div>
+          <div class="path"><span><b>本机</b>系统代理</span><b>→</b><span><b>同链路检测</b>推断出口</span><b>→</b><span><b>api.google…</b>1.4 s</span></div>
+        </div>
+      </div>
+    </div>
+    <section id="features">
+      <div class="wrap">
+        <h2>它解决什么</h2>
+        <p class="section-lead">一个代理软件里往往同时跑着好几条线路。某个 AI 必须走公司出口，另一个 AI 可以自由一点——只靠全局代理规则很难讲清楚。这个插件把「谁能走哪条线」变成每个 AI 的可编辑规则。</p>
+        <div class="features">
+          <div class="feature"><div class="icon">1</div><h3>按 AI 分开管</h3><p>Claude、GPT、Gemini、Grok、Mistral 各有自己的开关与规则，互不牵连。</p></div>
+          <div class="feature"><div class="icon">2</div><h3>不只判断地区</h3><p>可组合国家代码、代理节点名、出口 IP / CIDR 和 Cloudflare 机房；设置的条件要全部满足。</p></div>
+          <div class="feature"><div class="icon">3</div><h3>慢不等于错</h3><p>超时、重试都可设置。某次没测通时沿用最近一次结果；只有测到错误线路才立刻拦截。</p></div>
+          <div class="feature"><div class="icon">4</div><h3>一键检测页面</h3><p>magpie 侧边栏里的「出口拦截」页面展示线路路径、出口 IP、国家和机房，并可立即重测。</p></div>
+        </div>
+      </div>
+    </section>
+    <section id="how">
+      <div class="wrap">
+        <h2>怎么工作</h2>
+        <p class="section-lead">后台检测负责测量，网关中间件负责执行。页面本身运行在沙箱里，只读写插件设置，不直接联网。</p>
+        <div class="flow">
+          <div class="step"><div class="num">01 · PROBE</div><h4>线路检测</h4><p>访问各 AI 域名，读取 Cloudflare trace；有 mihomo 时再查这条连接走过的代理链。</p></div>
+          <div class="step"><div class="num">02 · OPTIONS</div><h4>写入结果</h4><p>检测结果写进插件 options；页面修改的规则也保存在那里，两者互不覆盖。</p></div>
+          <div class="step"><div class="num">03 · GATEWAY</div><h4>请求判定</h4><p>每次 agent 请求经过 magpie 网关时，按该 agent 的厂商规则核对最新线路。</p></div>
+          <div class="step"><div class="num">04 · ENFORCE</div><h4>放行或拒绝</h4><p>符合条件放行；不符合返回 403，并在错误里写明是哪条条件没过。</p></div>
+        </div>
+      </div>
+    </section>
+    <section id="install">
+      <div class="wrap">
+        <h2>安装</h2>
+        <p class="section-lead">需要 macOS 和 magpie。后台检测用 LaunchAgent；其他系统可前台运行 probe。</p>
+        <div class="two">
+          <div>
+            <div class="code-head"><h3>命令行</h3><button class="copy" data-copy="cmd1">复制</button></div>
+            <pre id="cmd1"><code>git clone https://github.com/sanshuil/magpie-egress-guard.git
+cd magpie-egress-guard
+npm test
+
+magpie plugin add "$PWD"
+node bin/probe.mjs --once --dry
+node bin/install-agent.mjs</code></pre>
+          </div>
+          <div class="panel">
+            <h3>安装后</h3>
+            <p>在 magpie 侧边栏找到「插件 › 出口拦截」。卡片里能看到检测时间、线路路径和规则。</p>
+            <p>点「检测」会让后台检测立即再测一次。设置保存在插件 options，重启 magpie 不会丢。</p>
+            <h3>应急</h3>
+            <div class="code-head"><h4>立刻停止拦截</h4><button class="copy" data-copy="cmd2">复制</button></div>
+            <pre id="cmd2"><code>magpie plugin off magpie-egress-guard
+node bin/install-agent.mjs --uninstall</code></pre>
+          </div>
+        </div>
+      </div>
+    </section>
+    <section id="rules">
+      <div class="wrap">
+        <h2>规则怎么填</h2>
+        <p class="section-lead">每张卡片对应一个 AI。设了的条件全部满足才放行；有一条不符合就拦截，即使「无法确认时」选了放行。</p>
+        <table>
+          <thead><tr><th>条件</th><th>例子</th><th>作用</th></tr></thead>
+          <tbody>
+            <tr><td>地区</td><td><code>只允许 DE</code> / <code>禁止 CN,HK,MO</code></td><td>按出口国家代码判断。留空表示不限。</td></tr>
+            <tr><td>节点</td><td><code>corp-proxy</code>、<code>fr-*</code></td><td>线路须经过其中一个代理名；<code>*</code> 是通配符。需要 mihomo 控制器。</td></tr>
+            <tr><td>出口 IP</td><td><code>203.0.113.10</code> / <code>203.0.113.0/24</code></td><td>支持 IPv4、IPv6 和 CIDR。适合只允许公司固定出口。</td></tr>
+            <tr><td>机房</td><td><code>FRA</code></td><td>Cloudflare 看到的机房代码。</td></tr>
+            <tr><td>无法确认时</td><td><code>拦截</code> / <code>放行</code></td><td>没有 trace、没有节点记录或检测过期时怎么处理。</td></tr>
+          </tbody>
+        </table>
+        <div class="two" style="margin-top:22px">
+          <div class="panel"><h3><span class="good">默认严格</span></h3><p>Anthropic（Claude Code、Claude Desktop）和 OpenAI（Codex）：开启，只允许 <code>DE</code>，无法确认时拦截。</p></div>
+          <div class="panel"><h3><span class="warn">默认宽松</span></h3><p>Google Gemini、xAI Grok 和 Mistral：默认关闭；开启后禁止 <code>CN,HK,MO</code>，无法确认时拦截。</p></div>
+        </div>
+      </div>
+    </section>
+    <section id="faq">
+      <div class="wrap">
+        <h2>常见问题</h2>
+        <details open><summary>为什么 Gemini 的出口是「推断」的？</summary><p>Google 的 API 不在 Cloudflare 后面，没有 <code>/cdn-cgi/trace</code>。检测程序先连接 Google 的 API 主机，在 mihomo 里查这条连接走过的代理链，再找一条同链路的 Cloudflare 主机测出口。找不到同链路主机时显示「无法确认」。</p></details>
+        <details><summary>代理慢会被误拦吗？</summary><p>不会因此立刻拦截。默认每次最多等 15 秒，失败重试 2 次；某次完全连不上时，沿用最近一次测通的结果，直到超过有效期。有效期按检测间隔、超时和重试自动计算，至少 180 秒。</p></details>
+        <details><summary>插件能看到所有 AI 请求吗？</summary><p>只能看到经过 magpie 网关的请求。agent 绕过 magpie 直连上游时管不到；如果代理按进程分流，检测程序和 magpie 的线路规则需要一致。</p></details>
+        <details><summary>按 provider 判断了吗？</summary><p>目前按发起请求的 agent 判断：Claude 用 Anthropic 的规则，Codex 用 OpenAI 的规则，等等。即使 cc 被 magpie 转到别的 provider，也仍按 Anthropic 的规则执行。</p></details>
+        <details><summary>怎么开发？</summary><p>修改中间件后运行 <code>node scripts/build-page.mjs</code>，然后跑 <code>npm test</code>。页面使用生成的 <code>page/rules.js</code>，保证页面显示和中间件执行的是同一套判断。</p></details>
+      </div>
+    </section>
+  </main>
+  <footer>
+    <div class="wrap"><span>magpie-egress-guard · MIT · <a href="https://github.com/sanshuil/magpie-egress-guard">GitHub</a></span><span>慢一点没关系，别走错节点。</span></div>
+  </footer>
+  <script>
+    document.querySelectorAll("button.copy").forEach((b) => {
+      b.addEventListener("click", async () => {
+        const text = document.getElementById(b.dataset.copy)?.innerText || ""
+        try { await navigator.clipboard.writeText(text); b.textContent = "已复制"; setTimeout(() => (b.textContent = "复制"), 1400) }
+        catch { b.textContent = "请手动复制" }
+      })
+    })
+  </script>
+</body>
+</html>

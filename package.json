@@ -87,7 +87,7 @@
     "type": "git",
     "url": "git+https://github.com/sanshuil/magpie-egress-guard.git"
   },
-  "homepage": "https://github.com/sanshuil/magpie-egress-guard#readme",
+  "homepage": "https://sanshuil.github.io/magpie-egress-guard/",
   "engines": {
     "node": ">=20"
   }

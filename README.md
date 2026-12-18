@@ -1,5 +1,7 @@
 # magpie-egress-guard
 
+项目主页：<https://sanshuil.github.io/magpie-egress-guard/>
+
 [magpie](https://github.com/yetone/magpie) 插件：给每个 AI 配一条出口规则（地区、节点、出口 IP、机房），线路不符合就拒绝该 AI 的请求，并在 magpie 窗口里提供「出口拦截」页面做线路检测。
 
 **English:** A magpie plugin that checks the network line each AI vendor's traffic leaves on (country, proxy node, egress IP, Cloudflare colo) and rejects that vendor's agent requests with a 403 when the line doesn't match the vendor's rule. Includes an in-app page for rules and line checks. A background probe (macOS LaunchAgent) does the measuring. Fail-closed by default.
