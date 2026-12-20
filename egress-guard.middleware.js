@@ -1,5 +1,5 @@
-// magpie-egress-guard: refuse an agent's request when the line its vendor's
-// traffic goes out on doesn't match that vendor's rule.
+// magpie-egress-guard: refuse a provider's try when the line its traffic
+// goes out on doesn't match that provider's vendor rule.
 //
 // The middleware runs in magpie's in-gateway JS engine, which has no fetch
 // and no file access, so it cannot look at the network itself. The probe
@@ -8,26 +8,36 @@
 // options to every request as ctx.options and picks up a change within a
 // second. The plugin's page edits the rules in the same options.
 //
+// Judgement is by PROVIDER, not by the agent that sent the request:
+//   - onRequest runs before a provider is picked, so it no longer rejects.
+//   - onAccount runs before each try on a subscription account (including
+//     plugin accounts such as Kiro). Returning {skip:true} passes that
+//     account over: this is the hook that actually stops a wrong line.
+//   - onProvider runs for every try, but magpie does not let a middleware
+//     turn a try away there; it is used for diagnostics only. Key-provider
+//     tries (no account) cannot be stopped by this plugin.
+//
 // options:
-//   enabled   guard on or off                                       true
-//   rules     one per vendor (anthropic, openai, google, xai, mistral):
-//     enabled     guard this vendor's agents
+//   enabled      guard on or off                                       true
+//   providerMode "provider" (actual upstream) or "agent" (legacy)  "provider"
+//   providerMap  provider id/name -> vendor id (or "none"); overrides defaults
+//   rules        one per vendor (anthropic, openai, google, xai, mistral):
+//     enabled     guard this vendor's providers
 //     regionMode  "allow" (only these) or "deny" (not these)
 //     regions     country codes; [] = no region condition
-//     ips         egress IPs or CIDRs (v4/v6) the line must leave from; [] = any
+//     ips         egress IPs or CIDRs (v4/v6) the line must leave from
 //     nodes       proxy names, one of which the mihomo chain must contain
-//                 (exact, or a glob with *); [] = any
-//     colos       Cloudflare data centres (FRA, …); [] = any
+//     colos       Cloudflare data centres (FRA, …)
 //     unknown     "block" or "pass" when the line can't be confirmed
 //   probe     { interval, timeoutSec, retries }, read by the probe
 //   verdict   written by the probe: { checkedAt, vendors: { <id>: {
 //               reachable, confirmed, loc, colo, ip, chains, error } } }
 //
 // A condition that is set and doesn't match blocks. A condition that can't
-// be evaluated (no trace, no chain, a stale verdict) makes the line
-// "unknown", which follows the rule's unknown policy.
+// be evaluated makes the line "unknown", which follows the rule's unknown
+// policy.
 
-// ctx.agent ids as magpie names them, and the vendor their requests go to
+// ctx.agent ids as magpie names them, for the legacy "agent" mode
 export const AGENT_VENDOR = {
   claude: "anthropic",
   "claude-desktop": "anthropic",
@@ -42,6 +52,44 @@ export const AGENT_VENDOR = {
 }
 
 export const VENDOR_IDS = ["anthropic", "openai", "google", "xai", "mistral"]
+export const UNMAPPED = "none"
+
+// Built-in provider -> vendor map. Lowercase provider ids and names.
+// A provider absent from the map is UNMAPPED: it isn't judged by this
+// plugin. In particular a Kiro provider is not judged by Anthropic's rule
+// just because it happens to serve a Claude model.
+export const PROVIDER_VENDOR = {
+  // Anthropic-compatible upstreams
+  anthropic: "anthropic",
+  claude: "anthropic",
+  "claude-official": "anthropic",
+  "claude-bridge": "anthropic",
+  "claude-subscription": "anthropic",
+  // OpenAI-compatible upstreams
+  openai: "openai",
+  codex: "openai",
+  "openai-official": "openai",
+  "azure-openai": "openai",
+  // Google / Antigravity
+  google: "google",
+  gemini: "google",
+  "google-gemini": "google",
+  antigravity: "google",
+  "agy-tui": "google",
+  // xAI / Mistral
+  xai: "xai",
+  grok: "xai",
+  "grok-app": "xai",
+  mistral: "mistral",
+  vibe: "mistral",
+  // Plugin providers with their own transports: not another vendor's rule
+  kiro: UNMAPPED,
+  "trae-cn": UNMAPPED,
+  "trae-global": UNMAPPED,
+  "opencode-zen-free": UNMAPPED,
+  workbuddy: UNMAPPED,
+  "workbuddy-ai": UNMAPPED,
+}
 
 const STRICT = { enabled: true, regionMode: "allow", regions: ["DE"], ips: [], nodes: [], colos: [], unknown: "block" }
 const LOOSE = { enabled: false, regionMode: "deny", regions: ["CN", "HK", "MO"], ips: [], nodes: [], colos: [], unknown: "block" }
@@ -52,6 +100,22 @@ export function defaultRule(id) {
 }
 
 export const DEFAULT_PROBE = { interval: 60, timeoutSec: 15, retries: 2 }
+
+// providerVendorOf picks a vendor for an actual provider. ctx.provider is
+// { id, name, account, model, origin }; account is {provider,name,kind,model}.
+// ctx.account is set on later hooks of the same try in magpie.
+export function providerVendorOf(provider, options) {
+  const p = provider || {}
+  const map = (options && options.providerMap) || {}
+  const keys = [p.id, p.name, p.kind && p.kind + ":" + p.id, p.origin]
+    .filter(Boolean)
+    .map((s) => String(s).toLowerCase())
+  for (const k of keys) {
+    if (Object.prototype.hasOwnProperty.call(map, k)) return map[k] || UNMAPPED
+    if (Object.prototype.hasOwnProperty.call(PROVIDER_VENDOR, k)) return PROVIDER_VENDOR[k]
+  }
+  return UNMAPPED
+}
 
 export function vendorOf(agent, protocol) {
   if (AGENT_VENDOR[agent]) return AGENT_VENDOR[agent]
@@ -85,7 +149,6 @@ export function rulesOf(o) {
     } else {
       if (legacyAgents) r.enabled = legacyAgents.some((a) => AGENT_VENDOR[a] === id)
       if (legacyAllow) {
-        // the old field: a list = only these, empty = anything but CN/HK/MO
         if (legacyAllow.length) Object.assign(r, { regionMode: "allow", regions: legacyAllow })
         else Object.assign(r, { regionMode: "deny", regions: ["CN", "HK", "MO"] })
       }
@@ -105,9 +168,8 @@ export function probeOf(o) {
   }
 }
 
-// maxAge: how old a verdict may be before it counts as unknown. A check
-// takes up to timeout x (retries + 1) on a slow line, so that is allowed
-// for on top of two intervals.
+// maxAge: a check takes up to timeout x (retries + 1) on a slow line, so
+// allow that for on top of two intervals.
 export function maxAgeOf(o) {
   if (o && Number.isFinite(o.maxAgeSec) && o.maxAgeSec > 0) return o.maxAgeSec
   const p = probeOf(o)
@@ -151,7 +213,6 @@ function v6(s) {
 
 const bytesOf = (s) => v4(s) || v6(s)
 
-// ipMatches: ip equals entry, or is inside it when entry is a CIDR
 export function ipMatches(ip, entry) {
   const a = bytesOf(String(ip || "").trim())
   if (!a) return false
@@ -178,7 +239,6 @@ export function validIpEntry(entry) {
   return /^\d+$/.test(bits) && n >= 0 && n <= b.length * 8
 }
 
-// nodeMatches: name equals pattern, or matches it with * as a wildcard
 export function nodeMatches(name, pattern) {
   const p = String(pattern).trim()
   if (p.indexOf("*") < 0) return name === p
@@ -188,8 +248,6 @@ export function nodeMatches(name, pattern) {
 
 // ---- deciding --------------------------------------------------------------
 
-// check measures one vendor's line against its rule:
-//   { state: "ok" | "block" | "unknown", why, failed: [condition names] }
 export function check(rule, v, stale) {
   if (stale) return { state: "unknown", why: stale, failed: [] }
   if (!v) return { state: "unknown", why: "这条线路还没检测", failed: [] }
@@ -229,15 +287,7 @@ export function check(rule, v, stale) {
   return { state: "ok", why: "", failed: [] }
 }
 
-// decide returns null to let the request through, or why it is refused.
-export function decide(options, agent, protocol, now) {
-  const o = options || {}
-  if (o.enabled === false) return null
-  const vendor = vendorOf(agent, protocol)
-  if (!vendor || !agent || !AGENT_VENDOR[agent]) return null
-  const rule = rulesOf(o)[vendor]
-  if (!rule.enabled) return null
-
+function staleOf(o, now, vendor) {
   const v = o.verdict
   let stale = ""
   if (!v || typeof v !== "object" || typeof v.checkedAt !== "number") stale = "还没有检测结果，后台检测在运行吗？"
@@ -246,23 +296,83 @@ export function decide(options, agent, protocol, now) {
     const max = maxAgeOf(o)
     if (age > max) stale = "检测结果已过期（" + age + " 秒前，上限 " + max + " 秒），后台检测在运行吗？"
   }
-  const line = v && v.vendors && v.vendors[vendor]
-  // a line the probe kept from an earlier check ages from that check
+  const line = v && v.vendors && vendor && v.vendors[vendor]
   if (!stale && line && line.carried && typeof line.checkedAt === "number") {
     const age = Math.round((now - line.checkedAt) / 1000)
     if (age > maxAgeOf(o)) stale = "最近 " + age + " 秒都没测通（" + (line.lastError || "连不上") + "）"
   }
-  const r = check(rule, line, stale)
-  if (r.state === "ok") return null
-  if (r.state === "unknown" && rule.unknown === "pass") return null
-  return "egress-guard: " + vendor + " " + (r.state === "unknown" ? "线路无法确认：" : "线路不符合规则：") + r.why
+  return stale
 }
 
+// decideVendor returns null to let a try through, or why it is refused.
+export function decideVendor(options, vendor, now) {
+  const o = options || {}
+  if (o.enabled === false || !vendor || vendor === UNMAPPED) return null
+  const rule = rulesOf(o)[vendor]
+  if (!rule || !rule.enabled) return null
+  const v = o.verdict
+  const line = v && v.vendors && v.vendors[vendor]
+  const r = check(rule, line, staleOf(o, now, vendor))
+  if (r.state === "ok") return null
+  if (r.state === "unknown" && rule.unknown === "pass") return null
+  return vendor + " " + (r.state === "unknown" ? "线路无法确认：" : "线路不符合规则：") + r.why
+}
+
+// Legacy agent-based decision, kept for tests and providerMode="agent".
+export function decide(options, agent, protocol, now) {
+  const o = options || {}
+  if (o.enabled === false || o.providerMode === "provider") return null
+  const vendor = vendorOf(agent, protocol)
+  if (!vendor || !agent || !AGENT_VENDOR[agent]) return null
+  return decideVendor(o, vendor, now)
+}
+
+// onRequest runs before a provider is picked. In the default provider mode
+// it must not reject: the request may end up on Kiro or another provider,
+// not on the agent's usual vendor.
 export function onRequest(body, ctx) {
   const why = decide(ctx.options, ctx.agent, ctx.protocol, Date.now())
   if (why) {
-    console.log(why)
-    ctx.reject(403, why)
+    console.log("egress-guard (agent mode): " + why)
+    ctx.reject(403, "egress-guard (agent mode): " + why)
   }
+  return undefined
+}
+
+// onAccount runs before each try on a subscription account. {skip:true}
+// passes the account over, which is the way to actually stop a try.
+export function onAccount(account, ctx) {
+  const o = (ctx && ctx.options) || {}
+  if (o.enabled === false || o.providerMode === "agent") return undefined
+  const p = {
+    id: account && (account.provider || account.id),
+    name: account && account.name,
+    kind: account && account.kind,
+    model: account && account.model,
+    origin: ctx.provider && ctx.provider.origin,
+  }
+  const vendor = providerVendorOf(p, o)
+  if (vendor === UNMAPPED) return undefined
+  const why = decideVendor(o, vendor, Date.now())
+  if (!why) return undefined
+  console.log("egress-guard: skip provider " + (p.id || "?") + " (" + vendor + "): " + why)
+  return { skip: true }
+}
+
+// onProvider runs for every try, but magpie won't let a middleware turn a
+// try away here. It is only a diagnostic: key providers (no account) can't
+// be stopped by onAccount, and are reported as uncovered.
+export function onProvider(provider, ctx) {
+  const o = (ctx && ctx.options) || {}
+  if (o.enabled === false || o.providerMode === "agent") return undefined
+  const vendor = providerVendorOf(provider, o)
+  if (vendor === UNMAPPED) return undefined
+  const why = decideVendor(o, vendor, Date.now())
+  if (!why) return undefined
+  const state = (ctx && ctx.state) || (ctx && (ctx.state = {}))
+  const key = String((provider && provider.id) || (provider && provider.name) || vendor)
+  if (state && state["egress:" + key]) return undefined
+  if (state) state["egress:" + key] = 1
+  console.log("egress-guard: provider " + key + " (" + vendor + ") would be blocked: " + why + " (onProvider can't stop a try)")
   return undefined
 }

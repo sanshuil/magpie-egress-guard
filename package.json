@@ -1,7 +1,7 @@
 {
   "name": "magpie-egress-guard",
-  "version": "0.3.0",
-  "description": "magpie plugin: per-AI egress rules (region, proxy node, egress IP, colo); requests whose line does not match are rejected, with a line-check page",
+  "version": "0.4.0",
+  "description": "magpie plugin: per-vendor egress rules keyed by actual provider; skip subscription accounts whose line does not match, with a line-check page",
   "type": "module",
   "license": "MIT",
   "files": [
@@ -30,6 +30,10 @@
     },
     "options": {
       "enabled": true,
+      "providerMode": "provider",
+      "providerMap": {
+        "kiro": "none"
+      },
       "probe": {
         "interval": 60,
         "timeoutSec": 15,

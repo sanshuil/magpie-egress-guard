@@ -68,6 +68,27 @@
     })
   }
 
+  // provider -> vendor map. Changing one row rewrites only that provider.
+  const providerBox = $("providerMap")
+  function providerRow(id) {
+    const mapped = R.providerVendorOf({ id }, opts)
+    const label = el("label", "provider")
+    label.append(el("span", "pid", id))
+    const s = el("select")
+    const choices = [[R.UNMAPPED, "不拦截"], ...S.VENDORS.map((v) => [v.id, v.name])]
+    for (const [v, t] of choices) {
+      const o = el("option", "", t)
+      o.value = v
+      s.append(o)
+    }
+    s.value = mapped
+    s.addEventListener("focus", () => (editing = true))
+    s.addEventListener("blur", () => (editing = false))
+    s.addEventListener("change", () => save((o) => ({ ...o, providerMap: { ...o.providerMap, [id]: s.value } })))
+    label.append(s)
+    return label
+  }
+
   $("check").onclick = () => {
     const at = Date.now()
     waitingFor = at
@@ -234,6 +255,7 @@
     sw.setAttribute("aria-checked", String(opts.enabled !== false))
     const p = R.probeOf(opts)
     for (const k of ["timeoutSec", "retries", "interval"]) $(k).value = p[k]
+    providerBox.replaceChildren(...S.providerIds(opts).map(providerRow))
 
     const sum = S.summary(opts, Date.now())
     const st = $("status")

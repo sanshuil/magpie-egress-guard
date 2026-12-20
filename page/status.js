@@ -16,14 +16,13 @@ var EgressStatus = (function () {
 
   function vendorName(id) {
     for (var i = 0; i < VENDORS.length; i++) if (VENDORS[i].id === id) return VENDORS[i].name
-    return id
+    return id === R.UNMAPPED ? "不拦截" : id
   }
 
   function split(text) {
     return String(text || "").split(/[,，\s]+/).map(function (s) { return s.trim() }).filter(Boolean)
   }
 
-  // parse* read the page's fields; bad lists entries that aren't valid
   function parseRegions(text) {
     var codes = [], bad = []
     split(text).forEach(function (s) {
@@ -38,7 +37,6 @@ var EgressStatus = (function () {
     return { values: v, bad: bad }
   }
   function parseNodes(text) {
-    // node names may hold spaces and other characters: one per comma
     var v = []
     String(text || "").split(/[,，\n]+/).forEach(function (s) { s = s.trim(); if (s && v.indexOf(s) < 0) v.push(s) })
     return { values: v, bad: [] }
@@ -72,9 +70,6 @@ var EgressStatus = (function () {
     return ""
   }
 
-  // vendorState is a card's badge: "ok" 连通, "block" 拦截, "warn" 无法确认
-  // (passed by the rule's unknown policy), "fail" 失败, "off" 未保护,
-  // "none" 未检测. guardOn is the page's main switch.
   function vendorState(o, id, now) {
     var rule = R.rulesOf(o)[id]
     var v = o.verdict && o.verdict.vendors && o.verdict.vendors[id]
@@ -88,7 +83,8 @@ var EgressStatus = (function () {
     return { state: v && !v.reachable ? "fail" : "block", label: v && !v.reachable ? "失败 · 拦截" : "无法确认 · 拦截", why: r.why }
   }
 
-  // summary is the 出口拦截 status line.
+  // In provider mode the status reports enabled vendor rules, not the
+  // agents that happened to send the requests.
   function summary(o, now) {
     o = o || {}
     if (o.enabled === false) return { state: "off", title: "未开启", detail: "不拦截任何请求" }
@@ -100,8 +96,17 @@ var EgressStatus = (function () {
       var st = vendorState(o, s.id, now)
       if (st.state === "block" || st.state === "fail") bad.push(s.name + "：" + st.why)
     })
-    if (bad.length) return { state: "block", title: "拦截", detail: bad.join("；") }
-    return { state: "pass", title: "放行", detail: "受保护的 AI：" + guarded.map(function (s) { return s.name }).join("、") + "，线路均符合规则" }
+    if (bad.length) return { state: "block", title: "拦截", detail: bad.join("；") + "。按 provider 判断：订阅账号会被跳过。" }
+    return { state: "pass", title: "放行", detail: "按 provider 判断；受保护的线路：" + guarded.map(function (s) { return s.name }).join("、") + "，均符合规则" }
+  }
+
+  // providerIds lists the ids shown in the provider -> vendor map editor
+  function providerIds(o) {
+    var ids = []
+    var map = (o && o.providerMap) || {}
+    for (var k in R.PROVIDER_VENDOR) if (ids.indexOf(k) < 0) ids.push(k)
+    for (var j in map) if (ids.indexOf(j) < 0) ids.push(j)
+    return ids.sort()
   }
 
   return {
@@ -114,5 +119,6 @@ var EgressStatus = (function () {
     countryName: countryName,
     vendorState: vendorState,
     summary: summary,
+    providerIds: providerIds,
   }
 })()

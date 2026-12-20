@@ -1,6 +1,6 @@
 import { test } from "node:test"
 import assert from "node:assert/strict"
-import { decide, onRequest, rulesOf, check, ipMatches, validIpEntry, nodeMatches, maxAgeOf, probeOf, defaultRule } from "../egress-guard.middleware.js"
+import { decide, decideVendor, onRequest, onAccount, onProvider, providerVendorOf, PROVIDER_VENDOR, UNMAPPED, rulesOf, check, ipMatches, validIpEntry, nodeMatches, maxAgeOf, probeOf, defaultRule } from "../egress-guard.middleware.js"
 import { parseTrace } from "../bin/probe.mjs"
 
 const now = 1_800_000_000_000
@@ -131,11 +131,45 @@ test("a vendor whose rule is off, unknown agents and the main switch let request
   assert.equal(decide({ ...o, enabled: false }, "claude", "anthropic", now), null)
 })
 
-test("onRequest calls ctx.reject with 403 and keeps the body", () => {
+test("onRequest does not reject in provider mode", () => {
   let got = null
-  const ctx = { agent: "claude", protocol: "anthropic", options: {}, reject: (s, m) => (got = [s, m]) }
+  const ctx = { agent: "claude", protocol: "anthropic", options: { providerMode: "provider" }, reject: (s, m) => (got = [s, m]) }
   assert.equal(onRequest({ model: "x" }, ctx), undefined)
-  assert.equal(got[0], 403)
+  assert.equal(got, null)
+})
+
+// ---- provider-based enforcement --------------------------------------------
+
+test("providerVendorOf uses the actual provider, with page overrides", () => {
+  assert.equal(providerVendorOf({ id: "kiro", name: "Kiro" }, {}), UNMAPPED)
+  assert.equal(providerVendorOf({ id: "openai" }, {}), "openai")
+  assert.equal(providerVendorOf({ id: "anthropic", name: "Kiro" }, {}), "anthropic")
+  const o = { providerMap: { kiro: "openai", anthropic: UNMAPPED } }
+  assert.equal(providerVendorOf({ id: "kiro" }, o), "openai")
+  assert.equal(providerVendorOf({ id: "anthropic" }, o), UNMAPPED)
+  assert.equal(providerVendorOf({ id: "mystery" }, o), UNMAPPED)
+  assert.equal(PROVIDER_VENDOR.kiro, UNMAPPED)
+})
+
+test("onAccount skips a subscription account whose provider line fails", () => {
+  const o = opts({ anthropic: line({ loc: "US" }) }, { rules: { anthropic: { nodes: ["corp-proxy"] } } })
+  assert.deepEqual(onAccount({ provider: "anthropic", kind: "plugin", name: "Claude" }, { options: o }), { skip: true })
+  const good = opts({ anthropic: line() })
+  assert.equal(onAccount({ provider: "anthropic", kind: "plugin" }, { options: good }), undefined)
+  // Kiro is not judged by Anthropic's rule
+  assert.equal(onAccount({ provider: "kiro", kind: "plugin" }, { options: o }), undefined)
+  // a vendor whose rule is off, and the main switch, are not skipped
+  assert.equal(onAccount({ provider: "google", kind: "plugin" }, { options: o }), undefined)
+  assert.equal(onAccount({ provider: "anthropic", kind: "plugin" }, { options: { ...o, enabled: false } }), undefined)
+})
+
+test("decideVendor and onProvider use the mapped vendor", () => {
+  const o = opts({ anthropic: line({ loc: "US" }) })
+  assert.match(decideVendor(o, "anthropic", now), /anthropic 线路不符合规则/)
+  assert.equal(decideVendor(o, UNMAPPED, now), null)
+  const ctx = { options: o, state: {}, provider: { id: "anthropic" } }
+  assert.equal(onProvider({ id: "anthropic", name: "Claude" }, ctx), undefined)
+  assert.equal(ctx.state["egress:anthropic"], 1)
 })
 
 test("parseTrace reads Cloudflare's trace", () => {

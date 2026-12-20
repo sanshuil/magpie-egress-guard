@@ -92,3 +92,9 @@ h2 { font-size: 15px; margin: 0 0 10px; }
 .rule input.bad { outline: 1px solid var(--bad); }
 .badge[data-state="warn"] { color: var(--warn, #b45309); }
 .badge[data-state="off"] { color: var(--magpie-muted, GrayText); }
+
+/* provider -> vendor map */
+.row.providers { flex-wrap: wrap; gap: 6px 10px; border-top: 0; padding-top: 0; }
+.provider { display: inline-flex; align-items: center; gap: 5px; font-size: 11px; border: 1px solid var(--magpie-line, ButtonBorder); border-radius: 7px; padding: 3px 5px 3px 8px; }
+.provider .pid { color: var(--magpie-muted, GrayText); }
+.provider select { padding: 2px 3px; font-size: 11px; }

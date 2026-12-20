@@ -4,11 +4,11 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>出口拦截</title>
-<link rel="stylesheet" href="style.css?v=1797581218">
+<link rel="stylesheet" href="style.css?v=1797766765">
 <script src="_magpie/bridge.js"></script>
-<script src="rules.js?v=1797581218"></script>
-<script src="status.js?v=1797581218"></script>
-<script src="app.js?v=1797581218" defer></script>
+<script src="rules.js?v=1797766765"></script>
+<script src="status.js?v=1797766765"></script>
+<script src="app.js?v=1797766765" defer></script>
 </head>
 <body>
 <main>
@@ -18,10 +18,17 @@
       <div class="row">
         <div class="label">
           <div class="t">拦截不安全出口</div>
-          <div class="d">总开关。开启后，各 AI 按下面自己的规则判断，线路不符合时拒绝它的请求。</div>
+          <div class="d">总开关。开启后，按实际 provider 找到厂商规则；订阅账号线路不符时跳过这个账号，而不是按发起请求的 agent 判断。</div>
         </div>
         <button type="button" class="switch" id="enabled" role="switch" aria-checked="false" aria-label="拦截不安全出口"><span></span></button>
       </div>
+      <div class="row">
+        <div class="label">
+          <div class="t">Provider → 厂商</div>
+          <div class="d">每个 provider 归哪家规则管。「不拦截」表示不使用本插件的规则。Kiro 默认不拦截，不再归 Claude 管。</div>
+        </div>
+      </div>
+      <div class="row providers" id="providerMap"></div>
       <div class="row">
         <div class="label">
           <div class="t">检测超时</div>

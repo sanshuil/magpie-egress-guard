@@ -9,7 +9,7 @@ import { VENDOR_IDS } from "../egress-guard.middleware.js"
 // page; load them the same way
 const load = (f) => readFileSync(new URL("../page/" + f, import.meta.url), "utf8")
 const ctx = vm.createContext({ Intl, console })
-vm.runInContext(load("rules.js") + "\n" + load("status.js") + "\nthis.S = EgressStatus", ctx)
+vm.runInContext(load("rules.js") + "\n" + load("status.js") + "\nthis.R = EgressRules\nthis.S = EgressStatus", ctx)
 const S = ctx.S
 const plain = (x) => JSON.parse(JSON.stringify(x))
 
@@ -52,4 +52,16 @@ test("summary", () => {
   assert.equal(bad.title, "拦截")
   assert.match(bad.detail, /OpenAI/)
   assert.equal(S.summary({ rules: { anthropic: { enabled: false }, openai: { enabled: false } } }, now).title, "未拦截")
+})
+
+test("provider map editor lists Kiro and unmaps it by default", () => {
+  const ids = plain(S.providerIds({}))
+  assert.ok(ids.includes("kiro"))
+  assert.ok(ids.includes("anthropic"))
+  assert.equal(ctx.R.providerVendorOf({ id: "kiro" }, {}), ctx.R.UNMAPPED)
+  assert.equal(ctx.R.providerVendorOf({ id: "anthropic" }, {}), "anthropic")
+})
+
+test("summary says judgement is by provider", () => {
+  assert.match(S.summary(o({ anthropic: de, openai: de }), now).detail, /按 provider 判断/)
 })

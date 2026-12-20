@@ -132,7 +132,7 @@
         <h1>慢一点没关系，<br><span class="grad">别走错节点。</span></h1>
         <p class="lead">给 Claude、Codex、Gemini、Grok、Mistral 分别设置出口规则：地区、节点、出口 IP、机房。线路不符合就拒绝请求，线路慢就等下一次检测，不误伤。</p>
         <div class="actions"><a class="btn primary" href="#install">开始安装 →</a><a class="btn" href="https://github.com/sanshuil/magpie-egress-guard">查看源码</a></div>
-        <div class="chips"><span class="chip">每条 AI 独立规则</span><span class="chip">按节点 / IP / 地区判断</span><span class="chip">超时与重试可调</span><span class="chip">magpie 应用内页面</span><span class="chip">MIT</span></div>
+        <div class="chips"><span class="chip">按实际 provider 判断</span><span class="chip">每条 AI 独立规则</span><span class="chip">按节点 / IP / 地区判断</span><span class="chip">超时与重试可调</span><span class="chip">magpie 应用内页面</span><span class="chip">MIT</span></div>
       </div>
       <div class="hero-card" aria-label="插件页面示意">
         <div class="window-bar"><i></i><i></i><i></i></div>
@@ -166,7 +166,7 @@
         <div class="flow">
           <div class="step"><div class="num">01 · PROBE</div><h4>线路检测</h4><p>访问各 AI 域名，读取 Cloudflare trace；有 mihomo 时再查这条连接走过的代理链。</p></div>
           <div class="step"><div class="num">02 · OPTIONS</div><h4>写入结果</h4><p>检测结果写进插件 options；页面修改的规则也保存在那里，两者互不覆盖。</p></div>
-          <div class="step"><div class="num">03 · GATEWAY</div><h4>请求判定</h4><p>每次 agent 请求经过 magpie 网关时，按该 agent 的厂商规则核对最新线路。</p></div>
+          <div class="step"><div class="num">03 · GATEWAY</div><h4>按 provider 判定</h4><p>看到的不是 agent，而是 magpie 实际选中的 provider；订阅账号线路不符时跳过该账号。</p></div>
           <div class="step"><div class="num">04 · ENFORCE</div><h4>放行或拒绝</h4><p>符合条件放行；不符合返回 403，并在错误里写明是哪条条件没过。</p></div>
         </div>
       </div>
@@ -224,7 +224,7 @@ node bin/install-agent.mjs --uninstall</code></pre>
         <details open><summary>为什么 Gemini 的出口是「推断」的？</summary><p>Google 的 API 不在 Cloudflare 后面，没有 <code>/cdn-cgi/trace</code>。检测程序先连接 Google 的 API 主机，在 mihomo 里查这条连接走过的代理链，再找一条同链路的 Cloudflare 主机测出口。找不到同链路主机时显示「无法确认」。</p></details>
         <details><summary>代理慢会被误拦吗？</summary><p>不会因此立刻拦截。默认每次最多等 15 秒，失败重试 2 次；某次完全连不上时，沿用最近一次测通的结果，直到超过有效期。有效期按检测间隔、超时和重试自动计算，至少 180 秒。</p></details>
         <details><summary>插件能看到所有 AI 请求吗？</summary><p>只能看到经过 magpie 网关的请求。agent 绕过 magpie 直连上游时管不到；如果代理按进程分流，检测程序和 magpie 的线路规则需要一致。</p></details>
-        <details><summary>按 provider 判断了吗？</summary><p>目前按发起请求的 agent 判断：Claude 用 Anthropic 的规则，Codex 用 OpenAI 的规则，等等。即使 cc 被 magpie 转到别的 provider，也仍按 Anthropic 的规则执行。</p></details>
+        <details open><summary>按 provider 判断了吗？</summary><p>是的。实际 provider 先经过「Provider → 厂商」映射，再按对应厂商的规则判断；订阅账号在 <code>onAccount</code> 里被跳过。Kiro 默认映射为「不拦截」，所以 Claude Code 被转到 Kiro 时不再按 Anthropic 的规则处理。key 账号没有 <code>onAccount</code>，目前无法跳过，只做诊断记录。</p></details>
         <details><summary>怎么开发？</summary><p>修改中间件后运行 <code>node scripts/build-page.mjs</code>，然后跑 <code>npm test</code>。页面使用生成的 <code>page/rules.js</code>，保证页面显示和中间件执行的是同一套判断。</p></details>
       </div>
     </section>
