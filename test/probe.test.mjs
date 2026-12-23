@@ -1,6 +1,6 @@
 import { test } from "node:test"
 import assert from "node:assert/strict"
-import { measure, connOf, magpieChainsOf, sameChain, merged, parseScutil, withRetries, carryForward, VENDORS } from "../bin/probe.mjs"
+import { measure, connOf, magpieChainsOf, sameChain, merged, parseScutil, withRetries, carryForward, recheckBad, VENDORS } from "../bin/probe.mjs"
 import { rulesOf } from "../egress-guard.middleware.js"
 
 const strictAll = rulesOf({ rules: Object.fromEntries(["anthropic", "openai", "google", "xai", "mistral"].map((id) => [id, { enabled: true, regionMode: "allow", regions: ["DE"] }])) })
@@ -59,7 +59,7 @@ test("google is not confirmed when no host shares its chain", async () => {
   assert.equal(v.vendors.google.state === "ok", false)
   assert.match(v.vendors.google.error, /no Cloudflare host found on the same line \(DIRECT\)/)
   // it tried the extra Cloudflare hosts before giving up
-  assert.ok(f.asked.includes("www.cloudflare.com/cdn-cgi/trace"))
+  assert.ok(f.asked.includes("x.ai/cdn-cgi/trace"))
 })
 
 test("google is not confirmed without a controller", async () => {
@@ -143,7 +143,7 @@ test("merged keeps the page's rules and turns the old setting into rules", () =>
   assert.equal(m.verdict, verdict)
   const kept = merged({ rules: { anthropic: { enabled: true, nodes: ["corp-proxy"] } }, probe: { timeoutSec: 30, retries: 1, interval: 120 } }, { interval: 60, timeout: 8000 }, verdict)
   assert.deepEqual(kept.rules.anthropic.nodes, ["corp-proxy"])
-  assert.deepEqual(kept.probe, { interval: 120, timeoutSec: 30, retries: 1 })
+  assert.deepEqual(kept.probe, { interval: 120, timeoutSec: 30, retries: 1, tls: "auto" })
 })
 
 test("withRetries tries again after a failure and counts the tries", async () => {
@@ -176,4 +176,26 @@ test("carryForward keeps the last confirmed line through a blip, not a wrong one
   assert.equal(v.vendors.openai.loc, "US") // reached and wrong: not covered up
   const old = carryForward({ ...prev, vendors: { anthropic: { ...good, checkedAt: now - 600_000 } } }, { checkedAt: now, vendors: { anthropic: { reachable: false } } }, 180)
   assert.equal(old.vendors.anthropic.carried, undefined)
+})
+
+test("recheckBad asks once more before accepting a single bad sample", async () => {
+  const base = { checkedAt: 1_800_000_000_000, vendors: { anthropic: { state: "ok", reachable: true, confirmed: true, loc: "DE", chains: CC, checkedAt: 1_800_000_000_000 } } }
+  const bad = { checkedAt: 1_800_000_005_000, vendors: { anthropic: { state: "block", reachable: true, confirmed: true, loc: "US", chains: CC } } }
+  const rules = rulesOf({})
+  let asks = 0
+  const good = async () => {
+    asks++
+    return { vendors: { anthropic: { state: "ok", reachable: true, confirmed: true, loc: "DE", chains: CC } } }
+  }
+  const v = await recheckBad(base, JSON.parse(JSON.stringify(bad)), rules, good, {})
+  assert.equal(asks, 1)
+  assert.equal(v.vendors.anthropic.state, "ok")
+  assert.equal(v.vendors.anthropic.rechecked, true)
+  // a sustained bad line stays bad
+  const still = await recheckBad(base, JSON.parse(JSON.stringify(bad)), rules, async () => ({ vendors: { anthropic: { state: "block", reachable: true, loc: "US", chains: CC } } }), {})
+  assert.equal(still.vendors.anthropic.state, "block")
+  assert.equal(still.vendors.anthropic.rechecked, true)
+  // even with no previous good line, a single bad sample is rechecked
+  const fresh = await recheckBad(null, JSON.parse(JSON.stringify(bad)), rules, good, {})
+  assert.equal(fresh.vendors.anthropic.state, "ok")
 })

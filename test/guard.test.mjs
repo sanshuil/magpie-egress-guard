@@ -106,10 +106,10 @@ test("no verdict or a stale one is unknown", () => {
 })
 
 test("maxAge allows for slow checks with retries", () => {
-  assert.equal(maxAgeOf({}), 2 * 60 + 15 * 3 + 30)
+  assert.equal(maxAgeOf({}), 180)
   assert.equal(maxAgeOf({ probe: { interval: 60, timeoutSec: 60, retries: 5 } }), 120 + 360 + 30)
   assert.equal(maxAgeOf({ maxAgeSec: 999 }), 999)
-  assert.deepEqual(probeOf({ probe: { timeoutSec: 600, retries: -1 } }), { interval: 60, timeoutSec: 60, retries: 0 })
+  assert.deepEqual(probeOf({ probe: { timeoutSec: 600, retries: -1 } }), { interval: 60, timeoutSec: 60, retries: 0, tls: "auto" })
 })
 
 // ---- decide / onRequest -----------------------------------------------------

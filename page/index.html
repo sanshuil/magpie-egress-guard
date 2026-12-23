@@ -4,11 +4,11 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>出口拦截</title>
-<link rel="stylesheet" href="style.css?v=1797766765">
+<link rel="stylesheet" href="style.css?v=1798023501">
 <script src="_magpie/bridge.js"></script>
-<script src="rules.js?v=1797766765"></script>
-<script src="status.js?v=1797766765"></script>
-<script src="app.js?v=1797766765" defer></script>
+<script src="rules.js?v=1798023501"></script>
+<script src="status.js?v=1798023501"></script>
+<script src="app.js?v=1798023501" defer></script>
 </head>
 <body>
 <main>
@@ -40,6 +40,8 @@
           重试 <input id="retries" type="number" min="0" max="5" step="1"> 次
           <span class="sep"></span>
           每 <input id="interval" type="number" min="10" max="3600" step="5"> 秒检测
+          <span class="sep"></span>
+          TLS <select id="tls" title="探测使用的 TLS 栈；Go 与 magpie 相同，避免被代理按客户端指纹分流"><option value="auto">自动</option><option value="go">Go</option><option value="node">Node</option></select>
         </div>
       </div>
       <div class="row status" id="status">

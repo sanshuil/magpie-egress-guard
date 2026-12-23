@@ -99,7 +99,7 @@ export function defaultRule(id) {
   return JSON.parse(JSON.stringify(r))
 }
 
-export const DEFAULT_PROBE = { interval: 60, timeoutSec: 15, retries: 2 }
+export const DEFAULT_PROBE = { interval: 60, timeoutSec: 8, retries: 1, tls: "auto" }
 
 // providerVendorOf picks a vendor for an actual provider. ctx.provider is
 // { id, name, account, model, origin }; account is {provider,name,kind,model}.
@@ -165,6 +165,7 @@ export function probeOf(o) {
     interval: num(p.interval, DEFAULT_PROBE.interval, 10, 3600),
     timeoutSec: num(p.timeoutSec, DEFAULT_PROBE.timeoutSec, 3, 60),
     retries: num(p.retries, DEFAULT_PROBE.retries, 0, 5),
+    tls: p.tls === "go" || p.tls === "node" ? p.tls : "auto",
   }
 }
 

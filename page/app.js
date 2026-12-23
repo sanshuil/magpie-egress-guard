@@ -68,6 +68,11 @@
     })
   }
 
+  const tlsSel = $("tls")
+  tlsSel.addEventListener("focus", () => (editing = true))
+  tlsSel.addEventListener("blur", () => (editing = false))
+  tlsSel.addEventListener("change", () => save((o) => ({ ...o, probe: { ...R.probeOf(o), tls: tlsSel.value } })))
+
   // provider -> vendor map. Changing one row rewrites only that provider.
   const providerBox = $("providerMap")
   function providerRow(id) {
@@ -255,6 +260,7 @@
     sw.setAttribute("aria-checked", String(opts.enabled !== false))
     const p = R.probeOf(opts)
     for (const k of ["timeoutSec", "retries", "interval"]) $(k).value = p[k]
+    tlsSel.value = p.tls
     providerBox.replaceChildren(...S.providerIds(opts).map(providerRow))
 
     const sum = S.summary(opts, Date.now())

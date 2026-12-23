@@ -222,7 +222,8 @@ node bin/install-agent.mjs --uninstall</code></pre>
       <div class="wrap">
         <h2>常见问题</h2>
         <details open><summary>为什么 Gemini 的出口是「推断」的？</summary><p>Google 的 API 不在 Cloudflare 后面，没有 <code>/cdn-cgi/trace</code>。检测程序先连接 Google 的 API 主机，在 mihomo 里查这条连接走过的代理链，再找一条同链路的 Cloudflare 主机测出口。找不到同链路主机时显示「无法确认」。</p></details>
-        <details><summary>代理慢会被误拦吗？</summary><p>不会因此立刻拦截。默认每次最多等 15 秒，失败重试 2 次；某次完全连不上时，沿用最近一次测通的结果，直到超过有效期。有效期按检测间隔、超时和重试自动计算，至少 180 秒。</p></details>
+        <details><summary>代理慢会被误拦吗？</summary><p>不会因此立刻拦截。默认每次最多等 8 秒，失败重试 1 次；某次完全连不上时，沿用最近一次测通的结果；一次偶发测到错误出口时会立刻复测，连续两次都错才拦，直到超过有效期。有效期按检测间隔、超时和重试自动计算，至少 180 秒。</p></details>
+        <details><summary>为什么探测要用 Go TLS？</summary><p>部分公司代理会按 TLS ClientHello 指纹把不同客户端分到不同出口。Node 的连接可能被分到美国出口，而 magpie 自身是 Go，走的是德国出口。探针默认优先用 Go 的 <code>crypto/tls</code>（没有 Go 时回退 Node），测到的才是 magpie 实际会走的线路。</p></details>
         <details><summary>插件能看到所有 AI 请求吗？</summary><p>只能看到经过 magpie 网关的请求。agent 绕过 magpie 直连上游时管不到；如果代理按进程分流，检测程序和 magpie 的线路规则需要一致。</p></details>
         <details open><summary>按 provider 判断了吗？</summary><p>是的。实际 provider 先经过「Provider → 厂商」映射，再按对应厂商的规则判断；订阅账号在 <code>onAccount</code> 里被跳过。Kiro 默认映射为「不拦截」，所以 Claude Code 被转到 Kiro 时不再按 Anthropic 的规则处理。key 账号没有 <code>onAccount</code>，目前无法跳过，只做诊断记录。</p></details>
         <details><summary>怎么开发？</summary><p>修改中间件后运行 <code>node scripts/build-page.mjs</code>，然后跑 <code>npm test</code>。页面使用生成的 <code>page/rules.js</code>，保证页面显示和中间件执行的是同一套判断。</p></details>

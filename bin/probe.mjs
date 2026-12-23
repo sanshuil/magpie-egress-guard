@@ -44,6 +44,7 @@ import net from "node:net"
 import tls from "node:tls"
 import os from "node:os"
 import path from "node:path"
+import { fileURLToPath } from "node:url"
 import { rulesOf, probeOf, check, maxAgeOf } from "../egress-guard.middleware.js"
 
 export const VENDORS = {
@@ -283,6 +284,85 @@ async function fetchOn(host, urlPath, ctx) {
 
 const errCode = (e) => String(e?.code || e?.cause?.code || e?.message || e)
 
+// ---- Go TLS probe (same TLS stack as magpie) -------------------------------
+// Some corporate proxies classify TLS ClientHello and route Node's connections
+// out of a different exit than Go's. bin/trace.go uses Go's crypto/tls so the
+// probe measures the line magpie actually takes. It's compiled once into the
+// user's cache; when Go isn't installed the probe falls back to Node TLS.
+
+const BIN_DIR = path.dirname(fileURLToPath(import.meta.url))
+const GO_SRC = path.join(BIN_DIR, "trace.go")
+const GO_BIN = path.join(os.homedir(), ".cache", "magpie-egress-guard", "trace-go")
+let goBuild = null
+
+function goCompiler() {
+  for (const p of [process.env.EGRESS_GUARD_GO, "/opt/homebrew/bin/go", "/usr/local/bin/go"]) {
+    if (p && existsSync(p)) return p
+  }
+  for (const d of String(process.env.PATH || "").split(":")) {
+    const p = path.join(d, "go")
+    if (d && existsSync(p)) return p
+  }
+  return ""
+}
+
+function ensureGo() {
+  if (!goCompiler() || !existsSync(GO_SRC)) return Promise.resolve("")
+  if (goBuild) return goBuild
+  goBuild = new Promise((resolve) => {
+    try {
+      const fresh = existsSync(GO_BIN) && statSync(GO_BIN).mtimeMs >= statSync(GO_SRC).mtimeMs
+      if (!fresh) {
+        import("node:fs").then(({ mkdirSync }) => {
+          mkdirSync(path.dirname(GO_BIN), { recursive: true })
+          execFileSync(goCompiler(), ["build", "-o", GO_BIN, GO_SRC], { cwd: BIN_DIR, timeout: 60000, stdio: "pipe" })
+          resolve(GO_BIN)
+        }).catch(() => resolve(""))
+      } else resolve(GO_BIN)
+    } catch {
+      resolve("")
+    }
+  })
+  return goBuild
+}
+
+// goFetchOn has the same shape as fetchOn: (host, urlPath, ctx) -> result
+export async function goFetchOn(host, urlPath, ctx) {
+  const bin = await ensureGo()
+  if (!bin) return { host, ms: 0, status: 0, body: "", chains: null, rule: "", payload: "", error: "go helper unavailable" }
+  const started = Date.now()
+  const input = JSON.stringify({
+    host,
+    path: urlPath,
+    proxy: ctx.proxy || "",
+    mihomo: ctx.sock || "",
+    timeoutMs: ctx.timeout || 8000,
+  })
+  try {
+    const out = execFileSync(bin, [], { input, encoding: "utf8", timeout: (ctx.timeout || 8000) + 3000, stdio: ["pipe", "pipe", "ignore"] })
+    const r = JSON.parse(out)
+    return {
+      host,
+      ms: Number(r.ms) || Date.now() - started,
+      status: Number(r.status) || 0,
+      body: String(r.body || ""),
+      chains: Array.isArray(r.chains) && r.chains.length ? r.chains : null,
+      rule: String(r.rule || ""),
+      payload: String(r.payload || ""),
+      error: String(r.error || ""),
+    }
+  } catch (e) {
+    return { host, ms: Date.now() - started, status: 0, body: "", chains: null, rule: "", payload: "", error: errCode(e) }
+  }
+}
+
+export async function autoFetchOn(host, urlPath, ctx) {
+  const mode = ctx.tls || "auto"
+  if (mode === "node") return fetchOn(host, urlPath, ctx)
+  if (mode === "go" || (await ensureGo())) return goFetchOn(host, urlPath, ctx)
+  return fetchOn(host, urlPath, ctx)
+}
+
 function traceOf(r) {
   const kv = parseTrace(r.body)
   return { loc: (kv.loc || "").toUpperCase(), colo: kv.colo || "", ip: kv.ip || "" }
@@ -294,7 +374,7 @@ function traceOf(r) {
 // fetcher is fetchOn, or a stand-in for the tests.
 // withRetries asks again after a failure: a slow or flaky proxy is not a
 // wrong line. Only the last try's failure counts.
-export function withRetries(fetcher, retries, gapMs = 3000) {
+export function withRetries(fetcher, retries, gapMs = 1000) {
   return async (host, p, ctx) => {
     let r
     for (let i = 0; i <= retries; i++) {
@@ -306,10 +386,15 @@ export function withRetries(fetcher, retries, gapMs = 3000) {
   }
 }
 
-export async function measure(opts = {}, rawFetcher = fetchOn) {
-  const ctx = { proxy: opts.proxy || "", sock: opts.sock || "", timeout: opts.timeout || 15000 }
-  const fetcher = withRetries(rawFetcher, Number.isInteger(opts.retries) ? opts.retries : 2, opts.retryGapMs ?? 3000)
-  const names = Object.keys(VENDORS)
+export async function measure(opts = {}, rawFetcher = autoFetchOn) {
+  const ctx = { proxy: opts.proxy || "", sock: opts.sock || "", timeout: opts.timeout || 8000, tls: opts.tls || "auto" }
+  const fetcher = withRetries(rawFetcher, Number.isInteger(opts.retries) ? opts.retries : 1, opts.retryGapMs ?? 1000)
+  // Only enabled vendors need a check; disabled ones keep their previous
+  // line in tick(), so a page 检测 doesn't wait on Google's extra hosts.
+  const all = Object.keys(VENDORS)
+  const names = Array.isArray(opts.vendors) && opts.vendors.length
+    ? all.filter((n) => opts.vendors.includes(n))
+    : all
   const first = await Promise.all(
     names.map((n) => fetcher(VENDORS[n].host, VENDORS[n].trace ? "/cdn-cgi/trace" : "/", ctx)),
   )
@@ -363,15 +448,17 @@ export async function measure(opts = {}, rawFetcher = fetchOn) {
         v.error = ctx.sock ? "mihomo had no record of the connection" : "no mihomo controller to tell the line"
       } else {
         let hit = traced.find((t) => sameChain(t.chains, r.chains))
-        while (!hit && extras.length) {
-          const h = extras.shift()
-          const x = await fetcher(h, "/cdn-cgi/trace", ctx)
-          if (x.error) continue
-          const t = traceOf(x)
-          if (!t.loc) continue
-          const rec = { host: h, chains: x.chains, ...t }
-          traced.push(rec)
-          if (sameChain(rec.chains, r.chains)) hit = rec
+        if (!hit) {
+          // up to three extra Cloudflare hosts, in parallel, so one slow
+          // host can't hold a check for minutes
+          const batch = extras.splice(0, 3)
+          const got = await Promise.all(batch.map((h) => fetcher(h, "/cdn-cgi/trace", ctx)))
+          got.forEach((x, j) => {
+            if (x.error) return
+            const t = traceOf(x)
+            if (t.loc) traced.push({ host: batch[j], chains: x.chains, ...t })
+          })
+          hit = traced.find((t) => sameChain(t.chains, r.chains))
         }
         if (hit) {
           Object.assign(v, { loc: hit.loc, colo: hit.colo, ip: hit.ip, via: hit.host, confirmed: true })
@@ -457,8 +544,24 @@ function line(verdict) {
   const t = new Date(verdict.checkedAt).toISOString()
   const parts = Object.entries(verdict.vendors).map(([n, r]) =>
     `${n}=${({ ok: "PASS", block: "BLOCK", off: "off", unknown: r.reachable ? "UNSURE" : "FAIL" })[r.state] || "?"} ${r.loc || "?"}/${r.colo || "?"} ${r.ip || ""} ${r.ms}ms${r.tries > 1 ? " x" + r.tries : ""}` +
-    (r.chains?.length ? " [" + r.chains.join("<") + "]" : "") + (r.via && r.via !== r.host ? " via " + r.via : "") + (r.carried ? " (kept last line; now " + r.lastError + ")" : "") + (r.error ? " " + r.error : ""))
+    (r.chains?.length ? " [" + r.chains.join("<") + "]" : "") + (r.via && r.via !== r.host ? " via " + r.via : "") + (r.carried ? " (kept last line; now " + r.lastError + ")" : "") + (r.rechecked ? " (rechecked " + (r.state === "ok" ? "ok" : "still bad") + ")" : "") + (r.error ? " " + r.error : ""))
   return `${t} proxy=${verdict.proxy || "none"} ${parts.join(" | ")}`
+}
+
+// recheckBad: a single bad sample on a line that was just good is often a
+// brief upstream wobble (the corporate proxy answering from another exit
+// for one connection). Ask that vendor once more before accepting a BLOCK;
+// if the second sample is good, keep it. A genuinely wrong node or a
+// sustained wrong region fails both samples and still blocks.
+export async function recheckBad(prev, verdict, rules, measureFn, opts) {
+  for (const [id, v] of Object.entries(verdict.vendors)) {
+    if (!rules[id]?.enabled || v.state !== "block" || !VENDORS[id].trace) continue
+    const again = await measureFn({ ...opts, vendors: [id] })
+    const r = again.vendors[id]
+    if (r && r.state === "ok") verdict.vendors[id] = { ...r, rechecked: true, previousError: v.error }
+    else verdict.vendors[id] = { ...v, rechecked: true }
+  }
+  return verdict
 }
 
 async function tick(o, requestedAt) {
@@ -467,8 +570,15 @@ async function tick(o, requestedAt) {
   const proxy = o.proxy === "none" ? "" : o.proxy || systemProxy()
   const timeout = before?.probe?.timeoutSec ? p.timeoutSec * 1000 : o.timeout || p.timeoutSec * 1000
   const rules = rulesOf(before || {})
-  const verdict = carryForward(before?.verdict, await measure({ rules, proxy, sock: mihomoSocket(o.mihomo), timeout, retries: p.retries }), maxAgeOf(before || {}))
-  for (const [n, v] of Object.entries(verdict.vendors)) if (v.carried) v.state = rules[n].enabled ? check(rules[n], v, "").state : "off"
+  const sock = mihomoSocket(o.mihomo)
+  const opts = { rules, proxy, sock, timeout, retries: p.retries, tls: p.tls }
+  const enabled = Object.keys(VENDORS).filter((n) => rules[n].enabled)
+  let verdict = carryForward(before?.verdict, enabled.length ? await measure({ ...opts, vendors: enabled }) : { checkedAt: Date.now(), proxy, controller: !!sock, vendors: {} }, maxAgeOf(before || {}))
+  verdict = await recheckBad(before?.verdict, verdict, rules, measure, opts)
+  for (const n of Object.keys(VENDORS)) if (!rules[n].enabled) {
+    const old = before?.verdict?.vendors?.[n]
+    verdict.vendors[n] = old ? { ...old, state: "off" } : { state: "off", name: VENDORS[n].name, host: VENDORS[n].host }
+  }
   if (requestedAt) verdict.requestedAt = requestedAt
   console.log(line(verdict))
   const fine = () => Object.values(verdict.vendors).every((r) => r.state !== "block")
