@@ -164,7 +164,7 @@
         <h2>怎么工作</h2>
         <p class="section-lead">后台检测负责测量，网关中间件负责执行。页面本身运行在沙箱里，只读写插件设置，不直接联网。</p>
         <div class="flow">
-          <div class="step"><div class="num">01 · PROBE</div><h4>线路检测</h4><p>访问各 AI 域名，读取 Cloudflare trace；有 mihomo 时再查这条连接走过的代理链。</p></div>
+          <div class="step"><div class="num">01 · PROBE</div><h4>线路检测</h4><p>访问各 AI 域名，读取 Cloudflare trace；有 mihomo / clash 内核控制器时（Unix socket 或 HTTP，自动探测）再查这条连接走过的代理链。</p></div>
           <div class="step"><div class="num">02 · OPTIONS</div><h4>写入结果</h4><p>检测结果写进插件 options；页面修改的规则也保存在那里，两者互不覆盖。</p></div>
           <div class="step"><div class="num">03 · GATEWAY</div><h4>按 provider 判定</h4><p>看到的不是 agent，而是 magpie 实际选中的 provider；订阅账号线路不符时跳过该账号。</p></div>
           <div class="step"><div class="num">04 · ENFORCE</div><h4>放行或拒绝</h4><p>符合条件放行；不符合返回 403，并在错误里写明是哪条条件没过。</p></div>
@@ -206,7 +206,7 @@ node bin/install-agent.mjs --uninstall</code></pre>
           <thead><tr><th>条件</th><th>例子</th><th>作用</th></tr></thead>
           <tbody>
             <tr><td>地区</td><td><code>只允许 DE</code> / <code>禁止 CN,HK,MO</code></td><td>按出口国家代码判断。留空表示不限。</td></tr>
-            <tr><td>节点</td><td><code>corp-proxy</code>、<code>fr-*</code></td><td>线路须经过其中一个代理名；<code>*</code> 是通配符。需要 mihomo 控制器。</td></tr>
+            <tr><td>节点</td><td><code>corp-proxy</code>、<code>fr-*</code></td><td>线路须经过其中一个代理名；<code>*</code> 是通配符。需要内核的外部控制器，自动探测，Unix socket 或 HTTP 均可。</td></tr>
             <tr><td>出口 IP</td><td><code>203.0.113.10</code> / <code>203.0.113.0/24</code></td><td>支持 IPv4、IPv6 和 CIDR。适合只允许公司固定出口。</td></tr>
             <tr><td>机房</td><td><code>FRA</code></td><td>Cloudflare 看到的机房代码。</td></tr>
             <tr><td>无法确认时</td><td><code>拦截</code> / <code>放行</code></td><td>没有 trace、没有节点记录或检测过期时怎么处理。</td></tr>
@@ -221,7 +221,7 @@ node bin/install-agent.mjs --uninstall</code></pre>
     <section id="faq">
       <div class="wrap">
         <h2>常见问题</h2>
-        <details open><summary>为什么 Gemini 的出口是「推断」的？</summary><p>Google 的 API 不在 Cloudflare 后面，没有 <code>/cdn-cgi/trace</code>。检测程序先连接 Google 的 API 主机，在 mihomo 里查这条连接走过的代理链，再找一条同链路的 Cloudflare 主机测出口。找不到同链路主机时显示「无法确认」。</p></details>
+        <details open><summary>为什么 Gemini 的出口是「推断」的？</summary><p>Google 的 API 不在 Cloudflare 后面，没有 <code>/cdn-cgi/trace</code>。检测程序先连接 Google 的 API 主机，在内核控制器里查这条连接走过的代理链，再找一条同链路的 Cloudflare 主机测出口。找不到控制器或同链路主机时显示「无法确认」。</p></details>
         <details><summary>代理慢会被误拦吗？</summary><p>不会因此立刻拦截。默认每次最多等 8 秒，失败重试 1 次；某次完全连不上时，沿用最近一次测通的结果；一次偶发测到错误出口时会立刻复测，连续两次都错才拦，直到超过有效期。有效期按检测间隔、超时和重试自动计算，至少 180 秒。</p></details>
         <details><summary>为什么探测要用 Go TLS？</summary><p>部分公司代理会按 TLS ClientHello 指纹把不同客户端分到不同出口。Node 的连接可能被分到美国出口，而 magpie 自身是 Go，走的是德国出口。探针默认优先用 Go 的 <code>crypto/tls</code>（没有 Go 时回退 Node），测到的才是 magpie 实际会走的线路。</p></details>
         <details><summary>插件能看到所有 AI 请求吗？</summary><p>只能看到经过 magpie 网关的请求。agent 绕过 magpie 直连上游时管不到；如果代理按进程分流，检测程序和 magpie 的线路规则需要一致。</p></details>

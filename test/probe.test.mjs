@@ -1,6 +1,8 @@
 import { test } from "node:test"
 import assert from "node:assert/strict"
-import { measure, connOf, magpieChainsOf, sameChain, merged, parseScutil, withRetries, carryForward, recheckBad, VENDORS } from "../bin/probe.mjs"
+import { measure, connOf, magpieChainsOf, sameChain, merged, parseScutil, withRetries, carryForward, recheckBad, parseControllerSpec, coreControllers, controllerFromConfig, discoverController, controllerGet, describeController, VENDORS } from "../bin/probe.mjs"
+import { fileURLToPath } from "node:url"
+import http from "node:http"
 import { rulesOf } from "../egress-guard.middleware.js"
 
 const strictAll = rulesOf({ rules: Object.fromEntries(["anthropic", "openai", "google", "xai", "mistral"].map((id) => [id, { enabled: true, regionMode: "allow", regions: ["DE"] }])) })
@@ -198,4 +200,83 @@ test("recheckBad asks once more before accepting a single bad sample", async () 
   // even with no previous good line, a single bad sample is rechecked
   const fresh = await recheckBad(null, JSON.parse(JSON.stringify(bad)), rules, good, {})
   assert.equal(fresh.vendors.anthropic.state, "ok")
+})
+
+// ---- controller discovery: unix socket and HTTP, any client ---------------
+
+const realFile = fileURLToPath(new URL("../package.json", import.meta.url))
+
+test("parseControllerSpec reads a unix path and an HTTP endpoint", () => {
+  assert.deepEqual(parseControllerSpec("/run/x.sock"), { kind: "unix", path: "/run/x.sock" })
+  assert.deepEqual(parseControllerSpec("unix:/run/x.sock"), { kind: "unix", path: "/run/x.sock" })
+  assert.deepEqual(parseControllerSpec("http://127.0.0.1:9090", "s3cret"), { kind: "http", url: "http://127.0.0.1:9090", secret: "s3cret" })
+  assert.deepEqual(parseControllerSpec("http://127.0.0.1:9090/?secret=abc"), { kind: "http", url: "http://127.0.0.1:9090", secret: "abc" })
+  assert.equal(parseControllerSpec(""), null)
+  assert.equal(parseControllerSpec("http://"), null)
+})
+
+test("coreControllers reads a running core's own arguments", () => {
+  const ps = [
+    "  808 /Applications/Clash Verge.app/Contents/MacOS/verge-mihomo -d /data -f /cfg/clash-verge.yaml -ext-ctl-unix /tmp/verge-mihomo.sock",
+    "  900 /Library/Application Support/dev.mlash.helper/core/mihomo -d /run -f /run/runtime.yaml",
+    "  950 /usr/bin/something-else --flag",
+  ].join("\n")
+  const cores = coreControllers(ps)
+  assert.equal(cores.length, 2)
+  assert.deepEqual([cores[0].unix, cores[0].config], ["/tmp/verge-mihomo.sock", "/cfg/clash-verge.yaml"])
+  assert.deepEqual([cores[1].unix, cores[1].addr, cores[1].config], ["", "", "/run/runtime.yaml"])
+})
+
+test("controllerFromConfig reads external-controller, its unix form and the secret", () => {
+  const cfg = controllerFromConfig("mode: rule\nmixed-port: 7890\nexternal-controller: 127.0.0.1:19090\nsecret: \"s3cret\"\ntun:\n  enable: false\n")
+  assert.deepEqual(cfg, { addr: "127.0.0.1:19090", unix: "", secret: "s3cret" })
+  const u = controllerFromConfig("external-controller-unix: /tmp/a.sock\nexternal-controller: ''\n")
+  assert.deepEqual([u.unix, u.addr, u.secret], ["/tmp/a.sock", "", ""])
+  assert.deepEqual(controllerFromConfig("mode: rule\n"), { addr: "", unix: "", secret: "" })
+})
+
+test("discoverController: what was asked for wins, then the running core, HTTP included", () => {
+  const ps = "  808 mihomo -d /d -f /cfg.yaml -ext-ctl-unix " + realFile
+  const asked = discoverController("http://127.0.0.1:19090", "s3cret", ps)
+  assert.deepEqual(asked, { kind: "http", url: "http://127.0.0.1:19090", secret: "s3cret" })
+  assert.deepEqual(discoverController("", "", ps), { kind: "unix", path: realFile })
+  const http = discoverController("", "tok", "  900 mihomo -d /d -f /cfg.yaml -ext-ctl 127.0.0.1:19090")
+  assert.deepEqual(http, { kind: "http", url: "http://127.0.0.1:19090", secret: "tok" })
+  assert.equal(discoverController("", "", "  950 /usr/bin/true"), null)
+})
+
+test("describeController never carries the secret", () => {
+  assert.equal(describeController({ kind: "http", url: "http://127.0.0.1:9090", secret: "s3cret" }), "http://127.0.0.1:9090")
+  assert.equal(describeController({ kind: "unix", path: "/tmp/a.sock" }), "unix:/tmp/a.sock")
+  assert.equal(describeController(null), "")
+})
+
+test("controllerGet talks to an HTTP controller that wants a bearer token", async () => {
+  const seen = []
+  const server = http.createServer((req, res) => {
+    seen.push(req.headers.authorization || "")
+    if (req.headers.authorization !== "Bearer s3cret") {
+      res.writeHead(401)
+      res.end("unauthorized")
+      return
+    }
+    res.writeHead(200, { "content-type": "application/json" })
+    res.end(JSON.stringify({ connections: [{ metadata: { sourcePort: "50002", host: "api.anthropic.com" }, chains: CC, rule: "DomainSuffix", rulePayload: "anthropic.com" }] }))
+  })
+  await new Promise((r) => server.listen(0, "127.0.0.1", r))
+  const url = "http://127.0.0.1:" + server.address().port
+  try {
+    const data = await controllerGet(parseControllerSpec(url, "s3cret"), "/connections")
+    assert.deepEqual(connOf(data, 50002, "api.anthropic.com"), { chains: CC, rule: "DomainSuffix", payload: "anthropic.com" })
+    assert.deepEqual(seen, ["Bearer s3cret"])
+    await assert.rejects(() => controllerGet(parseControllerSpec(url, "wrong"), "/connections"), /401/)
+  } finally {
+    server.close()
+  }
+})
+
+test("measure uses a controller object and reports it without its secret", async () => {
+  const v = await measure({ rules: strictAll, retries: 0, controller: { kind: "http", url: "http://127.0.0.1:9090", secret: "s3cret" } }, fake(base))
+  assert.equal(v.controller, "http://127.0.0.1:9090")
+  assert.equal(JSON.stringify(v).includes("s3cret"), false)
 })

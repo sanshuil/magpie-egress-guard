@@ -6,7 +6,8 @@
 // Input on stdin: JSON
 //
 //	{"host":"api.anthropic.com","path":"/cdn-cgi/trace","proxy":"127.0.0.1:7890",
-//	 "mihomo":"/path/to/verge-mihomo.sock","timeoutMs":8000}
+//	 "controller":{"kind":"unix","path":"/path/to/verge-mihomo.sock"},"timeoutMs":8000}
+//	or {"controller":{"kind":"http","url":"http://127.0.0.1:9090","secret":"..."}}
 //
 // Output on stdout: JSON
 //
@@ -29,11 +30,21 @@ import (
 )
 
 type request struct {
-	Host    string `json:"host"`
-	Path    string `json:"path"`
-	Proxy   string `json:"proxy"`
-	Mihomo  string `json:"mihomo"`
-	Timeout int    `json:"timeoutMs"`
+	Host       string          `json:"host"`
+	Path       string          `json:"path"`
+	Proxy      string          `json:"proxy"`
+	Mihomo     string          `json:"mihomo"` // old name: a unix socket path
+	Controller *controllerSpec `json:"controller"`
+	Timeout    int             `json:"timeoutMs"`
+}
+
+// controllerSpec is a mihomo/clash external controller: a unix socket, or an
+// HTTP endpoint with an optional bearer secret.
+type controllerSpec struct {
+	Kind   string `json:"kind"`
+	Path   string `json:"path"`
+	URL    string `json:"url"`
+	Secret string `json:"secret"`
 }
 
 type response struct {
@@ -60,21 +71,46 @@ type connResp struct {
 	} `json:"connections"`
 }
 
-func lookupChain(sock string, port int, host string, timeout time.Duration) ([]string, string, string) {
-	if sock == "" || port <= 0 {
-		return nil, "", ""
+func controllerClient(ctl *controllerSpec, legacySock string, timeout time.Duration) (*http.Client, string) {
+	if ctl != nil && ctl.Kind == "http" && ctl.URL != "" {
+		return &http.Client{Timeout: timeout}, strings.TrimRight(ctl.URL, "/")
 	}
-	// A plain unix-socket GET, no proxy. net/http handles chunked encoding.
-	client := &http.Client{
+	sock := ""
+	if ctl != nil && ctl.Path != "" {
+		sock = ctl.Path
+	} else {
+		sock = legacySock
+	}
+	if sock == "" {
+		return nil, ""
+	}
+	return &http.Client{
 		Timeout: timeout,
 		Transport: &http.Transport{
 			DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
 				return (&net.Dialer{Timeout: timeout}).DialContext(ctx, "unix", sock)
 			},
 		},
+	}, "http://unix"
+}
+
+func lookupChain(ctl *controllerSpec, legacySock string, port int, host string, timeout time.Duration) ([]string, string, string) {
+	if port <= 0 {
+		return nil, "", ""
+	}
+	client, base := controllerClient(ctl, legacySock, timeout)
+	if client == nil {
+		return nil, "", ""
 	}
 	for i := 0; i < 4; i++ {
-		resp, err := client.Get("http://unix/connections")
+		req, err := http.NewRequest("GET", base+"/connections", nil)
+		if err != nil {
+			return nil, "", ""
+		}
+		if ctl != nil && ctl.Secret != "" {
+			req.Header.Set("Authorization", "Bearer "+ctl.Secret)
+		}
+		resp, err := client.Do(req)
 		if err != nil {
 			return nil, "", ""
 		}
@@ -167,7 +203,7 @@ func main() {
 		out.Port = tc.LocalAddr().(*net.TCPAddr).Port
 	}
 	// Lookup the chain before TLS, while the connection is still open.
-	if ch, rule, payload := lookupChain(in.Mihomo, out.Port, in.Host, timeout); len(ch) > 0 {
+	if ch, rule, payload := lookupChain(in.Controller, in.Mihomo, out.Port, in.Host, timeout); len(ch) > 0 {
 		out.Chains, out.Rule, out.Payload = ch, rule, payload
 	}
 	_ = rawConn.SetDeadline(time.Now().Add(timeout))

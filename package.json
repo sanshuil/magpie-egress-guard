@@ -1,6 +1,6 @@
 {
   "name": "magpie-egress-guard",
-  "version": "0.5.0",
+  "version": "0.6.0",
   "description": "magpie plugin: per-vendor egress rules keyed by actual provider; skip subscription accounts whose line does not match, with a line-check page",
   "type": "module",
   "license": "MIT",

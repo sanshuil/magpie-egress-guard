@@ -31,13 +31,18 @@
 //   node bin/probe.mjs --once --dry      check and print, write nothing
 //
 // flags: --proxy host:port | none   (default: the macOS system HTTPS proxy)
-//        --mihomo <unix socket>     --plugin magpie-egress-guard
+//        --controller <unix path | http://host:port>   (default: found from
+//        the running mihomo/clash core: -ext-ctl-unix, -ext-ctl and its
+//        config's external-controller / secret; or EGRESS_GUARD_CONTROLLER)
+//        --controller-secret <s>    (or EGRESS_GUARD_CONTROLLER_SECRET)
+//        --mihomo <unix socket>     (old name of --controller)
+//        --plugin magpie-egress-guard
 //        --magpie <path to magpie>
 //        --interval / --timeout (ms) seed options.probe the first time;
 //        after that the page's settings (options.probe) are used
 
 import { execFileSync } from "node:child_process"
-import { existsSync, statSync } from "node:fs"
+import { existsSync, readFileSync, statSync } from "node:fs"
 import http from "node:http"
 import https from "node:https"
 import net from "node:net"
@@ -69,6 +74,8 @@ function args(argv) {
     magpie: "",
     proxy: "",
     mihomo: "",
+    controller: "",
+    controllerSecret: "",
     optionsFile: path.join(os.homedir(), ".config", "magpie", "plugins.json"),
     timeout: 0,
   }
@@ -82,6 +89,8 @@ function args(argv) {
     else if (a === "--magpie") o.magpie = next()
     else if (a === "--proxy") o.proxy = next()
     else if (a === "--mihomo") o.mihomo = next()
+    else if (a === "--controller") o.controller = next()
+    else if (a === "--controller-secret") o.controllerSecret = next()
     else if (a === "--options-file") o.optionsFile = next()
     else if (a === "--timeout") o.timeout = Number(next())
     else {
@@ -129,17 +138,116 @@ function systemProxy() {
   }
 }
 
-function mihomoSocket(given) {
-  const uid = typeof process.getuid === "function" ? process.getuid() : 0
-  for (const p of [given, process.env.MIHOMO_SOCKET, `/var/run/clash-verge-service/users/${uid}/verge-mihomo.sock`, "/tmp/verge/verge-mihomo.sock"]) {
-    if (p && existsSync(p)) return p
+// A mihomo/clash core exposes its external controller either on a unix
+// socket (-ext-ctl-unix, external-controller-unix) or over HTTP
+// (external-controller, optionally with a secret). Both forms are supported
+// and both are found from the running core's own arguments and config, so
+// any client (Clash Verge, Mlash, ...) works without configuration. A
+// secret is read at check time and never written into the plugin's options
+// or the verdict.
+
+const unquote = (v) => String(v || "").replace(/^["']|["']$/g, "")
+
+export function parseControllerSpec(spec, secret) {
+  const s = String(spec || "").trim()
+  if (!s) return null
+  if (/^https?:\/\//i.test(s)) {
+    let u
+    try {
+      u = new URL(s)
+    } catch {
+      return null
+    }
+    return { kind: "http", url: u.origin, secret: secret || u.searchParams.get("secret") || "" }
   }
-  return ""
+  return { kind: "unix", path: s.startsWith("unix:") ? s.slice(5) : s }
 }
 
-function controllerGet(sock, p, timeout = 3000) {
+// coreControllers reads `ps -axo command` for the endpoints a core was
+// started with, and the config file it was told to use.
+export function coreControllers(psText) {
+  const out = []
+  for (const line of String(psText || "").split("\n")) {
+    if (!/\b(mihomo|clash|sing-box)\b/i.test(line)) continue
+    if (!/-ext-ctl|external-controller/.test(line) && !/\s-(f|d)[= ]/.test(line)) continue
+    const pick = (flag) => unquote((new RegExp("(?:^|\\s)" + flag + "[= ]+(\"[^\"]+\"|\\S+)").exec(line) || [])[1])
+    out.push({ unix: pick("-ext-ctl-unix"), addr: pick("-ext-ctl"), config: pick("-f"), dir: pick("-d") })
+  }
+  return out
+}
+
+// controllerFromConfig reads external-controller, external-controller-unix
+// and secret from a core's config.
+export function controllerFromConfig(text) {
+  const kv = {}
+  for (const m of String(text || "").matchAll(/^[ \t]*(external-controller(?:-unix)?|secret)[ \t]*:[ \t]*(.*?)[ \t]*$/gm)) {
+    kv[m[1]] = unquote(m[2])
+  }
+  return { addr: kv["external-controller"] || "", unix: kv["external-controller-unix"] || "", secret: kv["secret"] || "" }
+}
+
+// describeController is what goes into the verdict: never the secret.
+export function describeController(c) {
+  if (!c) return ""
+  return c.kind === "http" ? c.url : "unix:" + c.path
+}
+
+function psOutput() {
+  try {
+    return execFileSync("/bin/ps", ["-axo", "command"], { encoding: "utf8", timeout: 3000, maxBuffer: 8 << 20 })
+  } catch {
+    return ""
+  }
+}
+
+function readConfig(file) {
+  try {
+    return controllerFromConfig(readFileSync(file, "utf8"))
+  } catch {
+    return {}
+  }
+}
+
+function httpController(addr, secret) {
+  const a = String(addr || "").trim()
+  if (!a) return null
+  return { kind: "http", url: "http://" + (/:\d+$/.test(a) ? a : a + ":9090"), secret: secret || "" }
+}
+
+// discoverController: what was asked for, else what the running core uses,
+// else the well-known Clash Verge socket.
+export function discoverController(given, secretGiven, psText) {
+  const secret = secretGiven || process.env.EGRESS_GUARD_CONTROLLER_SECRET || ""
+  for (const spec of [given, process.env.EGRESS_GUARD_CONTROLLER, process.env.MIHOMO_SOCKET]) {
+    const c = parseControllerSpec(spec, secret)
+    if (c && (c.kind === "http" || existsSync(c.path))) return c
+  }
+  for (const core of coreControllers(psText === undefined ? psOutput() : psText)) {
+    const cfg = core.config ? readConfig(core.config) : {}
+    if (core.unix && existsSync(core.unix)) return { kind: "unix", path: core.unix }
+    if (cfg.unix && existsSync(cfg.unix)) return { kind: "unix", path: cfg.unix }
+    const http = httpController(core.addr || cfg.addr, secret || cfg.secret)
+    if (http) return http
+  }
+  const uid = typeof process.getuid === "function" ? process.getuid() : 0
+  for (const p of [`/var/run/clash-verge-service/users/${uid}/verge-mihomo.sock`, "/tmp/verge/verge-mihomo.sock"]) {
+    if (existsSync(p)) return { kind: "unix", path: p }
+  }
+  return null
+}
+
+export async function controllerGet(ctl, p, timeout = 3000) {
+  if (!ctl) throw new Error("no controller")
+  if (ctl.kind === "http") {
+    const r = await fetch(ctl.url + p, {
+      headers: ctl.secret ? { authorization: "Bearer " + ctl.secret } : {},
+      signal: AbortSignal.timeout(timeout),
+    })
+    if (!r.ok) throw new Error("controller " + r.status)
+    return await r.json()
+  }
   return new Promise((resolve, reject) => {
-    const q = http.get({ socketPath: sock, path: p, timeout }, (r) => {
+    const q = http.get({ socketPath: ctl.path, path: p, timeout }, (r) => {
       let b = ""
       r.setEncoding("utf8")
       r.on("data", (d) => (b += d))
@@ -236,12 +344,12 @@ async function fetchOn(host, urlPath, ctx) {
   const started = Date.now()
   const out = { host, ms: 0, status: 0, body: "", chains: null, rule: "", payload: "", error: "" }
   const lookup = async (localPort) => {
-    if (!ctx.sock) return
+    if (!ctx.controller) return
     // mihomo lists a connection once it has dialled out for it; with a
     // proxy's CONNECT answered that is already so, straight out (TUN) it
     // can lag a moment
     for (let i = 0; i < 4 && !out.chains; i++) {
-      const c = connOf(await controllerGet(ctx.sock, "/connections"), localPort, host)
+      const c = connOf(await controllerGet(ctx.controller, "/connections"), localPort, host)
       if (c) Object.assign(out, c)
       else await new Promise((r) => setTimeout(r, 200))
     }
@@ -335,7 +443,8 @@ export async function goFetchOn(host, urlPath, ctx) {
     host,
     path: urlPath,
     proxy: ctx.proxy || "",
-    mihomo: ctx.sock || "",
+    controller: ctx.controller || null,
+    mihomo: ctx.controller && ctx.controller.kind === "unix" ? ctx.controller.path : "",
     timeoutMs: ctx.timeout || 8000,
   })
   try {
@@ -387,7 +496,12 @@ export function withRetries(fetcher, retries, gapMs = 1000) {
 }
 
 export async function measure(opts = {}, rawFetcher = autoFetchOn) {
-  const ctx = { proxy: opts.proxy || "", sock: opts.sock || "", timeout: opts.timeout || 8000, tls: opts.tls || "auto" }
+  const ctx = {
+    proxy: opts.proxy || "",
+    controller: opts.controller || (opts.sock ? { kind: "unix", path: opts.sock } : null),
+    timeout: opts.timeout || 8000,
+    tls: opts.tls || "auto",
+  }
   const fetcher = withRetries(rawFetcher, Number.isInteger(opts.retries) ? opts.retries : 1, opts.retryGapMs ?? 1000)
   // Only enabled vendors need a check; disabled ones keep their previous
   // line in tick(), so a page 检测 doesn't wait on Google's extra hosts.
@@ -406,9 +520,9 @@ export async function measure(opts = {}, rawFetcher = autoFetchOn) {
   })
 
   let connections = null
-  if (ctx.sock) {
+  if (ctx.controller) {
     try {
-      connections = await controllerGet(ctx.sock, "/connections")
+      connections = await controllerGet(ctx.controller, "/connections")
     } catch {
       /* none */
     }
@@ -445,7 +559,7 @@ export async function measure(opts = {}, rawFetcher = autoFetchOn) {
     } else if (!spec.trace && !r.error) {
       // the same chain, measured on a Cloudflare host
       if (!r.chains || !r.chains.length) {
-        v.error = ctx.sock ? "mihomo had no record of the connection" : "no mihomo controller to tell the line"
+        v.error = ctx.controller ? "mihomo had no record of the connection" : "no mihomo controller to tell the line"
       } else {
         let hit = traced.find((t) => sameChain(t.chains, r.chains))
         if (!hit) {
@@ -480,7 +594,7 @@ export async function measure(opts = {}, rawFetcher = autoFetchOn) {
   }
   const at = Date.now()
   for (const n of names) if (vendors[n].reachable) vendors[n].checkedAt = at
-  const verdict = { checkedAt: at, proxy: ctx.proxy, controller: !!ctx.sock, vendors }
+  const verdict = { checkedAt: at, proxy: ctx.proxy, controller: describeController(ctx.controller), vendors }
   // for the log only; the middleware decides with the rules it has then
   const rules = opts.rules || rulesOf({})
   for (const n of names) vendors[n].state = rules[n].enabled ? check(rules[n], vendors[n], "").state : "off"
@@ -545,7 +659,7 @@ function line(verdict) {
   const parts = Object.entries(verdict.vendors).map(([n, r]) =>
     `${n}=${({ ok: "PASS", block: "BLOCK", off: "off", unknown: r.reachable ? "UNSURE" : "FAIL" })[r.state] || "?"} ${r.loc || "?"}/${r.colo || "?"} ${r.ip || ""} ${r.ms}ms${r.tries > 1 ? " x" + r.tries : ""}` +
     (r.chains?.length ? " [" + r.chains.join("<") + "]" : "") + (r.via && r.via !== r.host ? " via " + r.via : "") + (r.carried ? " (kept last line; now " + r.lastError + ")" : "") + (r.rechecked ? " (rechecked " + (r.state === "ok" ? "ok" : "still bad") + ")" : "") + (r.error ? " " + r.error : ""))
-  return `${t} proxy=${verdict.proxy || "none"} ${parts.join(" | ")}`
+  return `${t} proxy=${verdict.proxy || "none"} ctl=${verdict.controller || "none"} ${parts.join(" | ")}`
 }
 
 // recheckBad: a single bad sample on a line that was just good is often a
@@ -570,10 +684,10 @@ async function tick(o, requestedAt) {
   const proxy = o.proxy === "none" ? "" : o.proxy || systemProxy()
   const timeout = before?.probe?.timeoutSec ? p.timeoutSec * 1000 : o.timeout || p.timeoutSec * 1000
   const rules = rulesOf(before || {})
-  const sock = mihomoSocket(o.mihomo)
-  const opts = { rules, proxy, sock, timeout, retries: p.retries, tls: p.tls }
+  const controller = discoverController(o.controller || o.mihomo, o.controllerSecret)
+  const opts = { rules, proxy, controller, timeout, retries: p.retries, tls: p.tls }
   const enabled = Object.keys(VENDORS).filter((n) => rules[n].enabled)
-  let verdict = carryForward(before?.verdict, enabled.length ? await measure({ ...opts, vendors: enabled }) : { checkedAt: Date.now(), proxy, controller: !!sock, vendors: {} }, maxAgeOf(before || {}))
+  let verdict = carryForward(before?.verdict, enabled.length ? await measure({ ...opts, vendors: enabled }) : { checkedAt: Date.now(), proxy, controller: describeController(controller), vendors: {} }, maxAgeOf(before || {}))
   verdict = await recheckBad(before?.verdict, verdict, rules, measure, opts)
   for (const n of Object.keys(VENDORS)) if (!rules[n].enabled) {
     const old = before?.verdict?.vendors?.[n]
